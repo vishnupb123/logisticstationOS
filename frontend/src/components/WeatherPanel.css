@@ -1,0 +1,153 @@
+.wx {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.wx__eyebrow {
+  font-size: 11px;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.wx__nowline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 13px;
+  margin-top: 4px;
+}
+
+.wx__temp {
+  font-size: 24px;
+  line-height: 1;
+}
+
+.wx__hours {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0 0 4px;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(96px, 1fr);
+  gap: 6px;
+  overflow-x: auto;
+}
+
+.wx__hour {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--gridline);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+
+.wx__hour--1 {
+  border-top-color: var(--status-warning);
+}
+
+.wx__hour--2 {
+  border-top-color: var(--status-serious);
+}
+
+.wx__hour--3 {
+  border-top-color: var(--status-critical);
+}
+
+.wx__clock {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.wx__cond {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-height: 2.7em;
+  color: var(--text-primary);
+}
+
+.wx__crossings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.wx__crossing {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.wx__crossing-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.wx__crossing-now {
+  font-size: 12px;
+  margin: 6px 0;
+  color: var(--text-secondary);
+}
+
+.wx__crossing-now strong {
+  color: var(--text-primary);
+}
+
+.wx__steps {
+  width: 100%;
+  font-size: 12px;
+}
+
+.wx__steps th,
+.wx__steps td {
+  padding: 4px 6px;
+}
+
+.wx__sailings {
+  font-size: 12px;
+  margin-top: 6px;
+}
+
+.wx__warnings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.wx__warnings li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.wx__warnings li > .sev-chip {
+  flex: none;
+}
+
+.wx__note {
+  font-size: 12px;
+  margin: 0;
+}
+
+@media (max-width: 480px) {
+  .wx__crossings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

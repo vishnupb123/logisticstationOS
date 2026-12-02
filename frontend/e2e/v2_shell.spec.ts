@@ -30,6 +30,7 @@ test.describe("settings", () => {
     await page.goto("/settings");
     await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
     await expect(page.getByTestId("site-profile")).toContainText("pick start");
+    await page.getByRole("tab", { name: "WIP Settings" }).click();
     const dwell = page.getByTestId("setting-induct_dwell_minutes");
     await dwell.fill("75");
     await page.getByTestId("settings-save").click();
@@ -103,6 +104,12 @@ test("pitch day: chapter jump to 10:00 raises the cycle banner and force induct 
   await page.getByTestId("cycle-force-induct").click();
   await expect(page.getByTestId("cycle-effect")).toBeVisible();
   await expect(page.getByTestId("cycle-effect")).not.toContainText(/error|failed/i);
+  // v2.3: force induct is a floor action — it applies once marked done on the floor
+  await expect(page.getByTestId("cycle-effect")).toContainText(/floor instruction/);
+  const st = await (await request.get(`${API}/runtime/sessions/default/state`)).json();
+  const ft = st.views.floor_tasks.items.find((x: { kind: string; status: string }) => x.kind === "force_induct" && x.status === "to_do");
+  expect(ft, "a force_induct floor task").toBeTruthy();
+  expect((await request.post(`${API}/runtime/sessions/default/floor-tasks/${ft.id}/done`)).ok()).toBeTruthy();
   await expect
     .poll(async () => {
       const r = await request.get(`${API}/runtime/sessions/default/state`);

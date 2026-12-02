@@ -64,15 +64,16 @@ def test_dynamic_induct_target_is_remaining_volume_over_belt_time():
     tw = _twin()
     tw.run_until(240)
     m = engine.compute(tw)["induct_fph"]
-    belt_h = tw.belt_run_minutes(240, tw.cutoff / 60) / 60
+    # sort ends at induct end (sequencing requested), not at pick start
+    belt_h = tw.belt_run_minutes(240, tw.induct_end / 60) / 60
     assert m["target"] == round(engine.remaining_volume(tw) / belt_h)
 
 
 def test_belt_run_time_subtracts_fast_start_breaks_and_lunch():
     tw = _twin()
     c = tw.config
-    total = tw.belt_run_minutes(c.induct.start_minute, c.cycle.pick_start_minute)
-    raw = c.cycle.pick_start_minute - c.induct.start_minute
+    total = tw.belt_run_minutes(c.induct.start_minute, c.induct_end_minute)
+    raw = c.induct_end_minute - c.induct.start_minute
     deduct = c.settings.fast_start_minutes + sum(b.minutes for b in c.settings.breaks)
     assert total == raw - deduct
 

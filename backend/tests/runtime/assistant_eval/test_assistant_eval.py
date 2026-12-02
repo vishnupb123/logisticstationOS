@@ -1,6 +1,7 @@
 """Station Assistant golden evaluation (HANDOFF_V2 §10.2).
 
-20 questions × 3 seeded days = 60 cases. For each case:
+30 questions × 3 seeded days = 90 cases (v2.1 adds swipe to finish, flow
+balance, non-conveyables, aisles, fast start and sequencing; v2.2 weather; v2.3 who does what, TPH, wave progress). For each case:
 - routing: the question reaches the expected topic (target ≥ 0.95);
 - fact recall: the numbers the answer must contain — computed independently
   from the twin — appear in the reply (target ≥ 0.9);
@@ -86,6 +87,52 @@ def facts_for(topic: str, tw) -> list[list[str]]:  # noqa: C901
         return [_n(co.known_ofd()["ofd_volume"])]
     if topic == "fingers":
         return [_n(tw.finger_stats["FINGER-A"]["full_bay"])]
+    # v2.1 (owner-described processes)
+    if topic == "departures":
+        left = [r for r in tw.routes if r.left_at is not None]
+        ok = sum(1 for r in left if r.departed_at is not None and r.departed_at <= r.planned_depart)
+        return [_n(ok), _n(len(left))]
+    if topic == "flow_balance":
+        return [_n(len(tw.flow_actions))]
+    if topic == "noncon":
+        return [_n(k["inducted_nc"])]
+    if topic == "aisles":
+        return [_n(len(tw.active_aisles()))]
+    if topic == "weather":
+        from app.simulation.station_ops.weather import weather_view
+
+        w = weather_view(tw, 12)
+        return [_n(w["station"]["now"]["wind_kph"]), _n(w["station"]["now"]["gust_kph"])]
+    if topic == "fast_start":
+        fs = tw.fast_start()
+        return [_n(fs["met"]), _n(fs["total"])]
+    if topic == "sequencing":
+        from app.simulation.station_ops.model import clock
+
+        return [[clock(tw.induct_end / 60)], [clock(tw.cutoff / 60)]]
+    # v2.3 — computed independently of the explain functions
+    if topic == "who_does_what":
+        from app.simulation.station_ops.action_policy import AUTO_KINDS, FLOOR_KINDS
+
+        return [_n(len(AUTO_KINDS)), _n(len(FLOOR_KINDS))]
+    if topic == "tph":
+        from app.simulation.station_ops import calculators as calc
+
+        d = calc.defaults(tw)["tph"]
+        staff = sum(r["staff"] * r["hours_each"] for r in d["staff"]) + d["vet_vto_hours"]
+        return [_n(round(d["volume"] / staff, 2)), _n(round(staff, 2))]
+    if topic == "wave_progress":
+        from app.simulation.station_ops import calculators as calc
+
+        waves = calc.waves_progress(tw)
+        return [_n(sum(1 for w in waves if w["at_risk"] and not w["done"])), _n(len(waves))]
+    # v2.4 — from the twin's counters / raw state
+    if topic == "missing_parcels":
+        return [_n(k["parcels_missing"])]
+    if topic == "pm_shift":
+        return [_n(len(tw.pm.trucks))]
+    if topic == "next_shift":
+        return [_n(co.known_ofd()["ofd_volume"])]
     return []
 
 
@@ -110,6 +157,23 @@ QUESTIONS = [
     ("What did the agents do?", "decisions"),
     ("Explain the no-read rate by line", "quality"),
     ("Show me the downtime DPMO", "quality"),
+    # v2.1
+    ("Did the drivers swipe to finish in their wave?", "departures"),
+    ("How is the flow balance between induct and stow?", "flow_balance"),
+    ("How many non-conveyables went through the NC belt?", "noncon"),
+    ("How many aisles per stower?", "aisles"),
+    ("Did every belt make induct fast start?", "fast_start"),
+    ("When does sequencing start?", "sequencing"),
+    # v2.2
+    ("What's the weather forecast for the ferry crossings?", "weather"),
+    # v2.3
+    ("What can the agents do on their own?", "who_does_what"),
+    ("What is our TPH today?", "tph"),
+    ("Are any waves at risk?", "wave_progress"),
+    # v2.4
+    ("Which bags should we search for the missing parcels?", "missing_parcels"),
+    ("What did the PM associate do with the pallet truck?", "pm_shift"),
+    ("What are the risks for the next shift?", "next_shift"),
 ]
 
 

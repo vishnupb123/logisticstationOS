@@ -28,7 +28,10 @@ METRIC_DEFINITIONS: dict[str, dict] = {
     "otd": {
         "label": "On-Time Departure",
         "status": _P,
-        "formula": "routes departed <= planned depart + tolerance / routes departed (current plan)",
+        "formula": "routes swiped to finish by the end of their wave (+ tolerance) / routes "
+        "departed — a route departs only when its driver has scanned every cart and swiped "
+        "to finish; a van that left without swiping counts as late once its wave has ended "
+        "(current plan)",
     },
     "otd_original_plan": {
         "label": "OTD vs. original plan",
@@ -86,7 +89,9 @@ METRIC_DEFINITIONS: dict[str, dict] = {
     "swipe_compliance": {
         "label": "Swipe-to-finish compliance",
         "status": _P,
-        "formula": "returned drivers who swiped to finish / drivers returned",
+        "formula": "routes whose driver scanned every cart and swiped to finish before "
+        "the end of the route's wave / routes whose van has left the yard (a route counts "
+        "as departed only at swipe to finish — owner-described)",
     },
     "rts_rate": {
         "label": "RTS rate",
@@ -190,6 +195,8 @@ STATUSES = (
     "cluster_transfer",
     "held_damaged",
     "cancelled_inbound",
+    # v2.4: slipped into another route's bag and left with that route
+    "wrong_route",
 )
 LABOR_ROLES = ("induct", "stow", "pick", "problem_solve", "high_value")
 
@@ -300,6 +307,11 @@ def _route_rows(twin: StationOpsTwin, projected: dict[int, float]) -> list[dict]
                 "staged_at": clock(r.staged_at / 60) if r.staged_at is not None else None,
                 "departed_at": clock(r.departed_at / 60) if r.departed_at is not None else None,
                 "depart_late_minutes": late,
+                "zone": r.zone,
+                "wave_window": f"{clock(r.wave_start / 60)}–{clock(r.planned_depart / 60)}",
+                "left_yard_at": clock(r.left_at / 60) if r.left_at is not None else None,
+                "carts_scanned": r.carts_scanned,
+                "swipe_pending": r.swipe_pending,
                 "projected_stage_at": clock(proj / 60) if proj is not None else None,
                 "at_risk": proj is not None and proj > r.stage_by,
                 "not_attempted": r.not_attempted,
@@ -366,9 +378,19 @@ def build_snapshot(twin: StationOpsTwin, frame: int) -> StationOpsSnapshot:  # n
     routes = _route_rows(twin, projected)
     staged = sum(1 for r in twin.routes if r.staged_at is not None)
     timely = sum(1 for r in twin.routes if r.staged_at is not None and r.staged_at <= r.stage_by)
-    dep = [r for r in twin.routes if r.departed_at is not None]
-    on_time = sum(1 for r in dep if r.departed_at <= r.planned_depart + tol)
-    on_time_orig = sum(1 for r in dep if r.departed_at <= r.original_depart + tol)
+    # a route counts as departed only at swipe to finish; a van that left without
+    # swiping is still "staged" — and already late once its wave has ended
+    dep = [
+        r
+        for r in twin.routes
+        if r.departed_at is not None or (r.left_at is not None and now > r.planned_depart + tol)
+    ]
+    on_time = sum(
+        1 for r in dep if r.departed_at is not None and r.departed_at <= r.planned_depart + tol
+    )
+    on_time_orig = sum(
+        1 for r in dep if r.departed_at is not None and r.departed_at <= r.original_depart + tol
+    )
     at_risk = sum(1 for r in routes if r["at_risk"])
     route_status = Counter(r.status for r in twin.routes)
 
@@ -387,6 +409,7 @@ def build_snapshot(twin: StationOpsTwin, frame: int) -> StationOpsSnapshot:  # n
             "cluster_transfer",
             "cancelled_inbound",
             "held_damaged",
+            "wrong_route",
         )
     )
     known_misses = misses + not_attempted
@@ -395,7 +418,14 @@ def build_snapshot(twin: StationOpsTwin, frame: int) -> StationOpsSnapshot:  # n
             1
             for p in today
             if p.status
-            in ("pending_receive", "missed_induct", "pending_approval", "problem_solve", "jackpot")
+            in (
+                "pending_receive",
+                "missed_induct",
+                "pending_approval",
+                "problem_solve",
+                "jackpot",
+                "pending_stow",  # v2.4: a missing parcel still in another (unpicked) bag
+            )
         )
     delivered_now = sum(1 for p in today if p.attempt_at and p.attempt_at <= now and p.delivered)
     failed_now = sum(
@@ -403,8 +433,10 @@ def build_snapshot(twin: StationOpsTwin, frame: int) -> StationOpsSnapshot:  # n
     )
     dispatched = sum(1 for p in twin.pkgs if p.departed_at is not None)
     hv_disp = [p for p in twin.pkgs if p.hv and p.departed_at is not None]
-    returned = [d for d in twin.drivers if d.return_at and d.return_at <= now]
-    swiped = sum(1 for d in returned if d.swiped_at is not None and d.swiped_at <= now)
+    left = [r for r in twin.routes if r.left_at is not None]
+    swiped = sum(
+        1 for r in left if r.departed_at is not None and r.departed_at <= r.planned_depart + tol
+    )
     labor_hours = sum(sum(twin.series.get(f"labor_{r}", [])) for r in LABOR_ROLES)
 
     t = c.targets
@@ -468,7 +500,7 @@ def build_snapshot(twin: StationOpsTwin, frame: int) -> StationOpsSnapshot:  # n
         ),
         "swipe_compliance": Metric(
             key="swipe_compliance",
-            value=_ratio(swiped, len(returned)),
+            value=_ratio(swiped, len(left)),
             target=t.swipe_compliance,
             unit="ratio",
         ),

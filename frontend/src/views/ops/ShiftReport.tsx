@@ -3,7 +3,9 @@
 // tomorrow's plan — computed by the backend's deterministic analyses and
 // watermarked as simulated so it can never be mistaken for a real record.
 import { pctv } from "../../api/runtime";
-import { type ShiftReport as Report, useReport } from "../../api/runtimeV2";
+import { type ShiftReport as ReportBase, useReport } from "../../api/runtimeV2";
+import { REPORT_PDF_URL, type ReportV24 } from "../../api/v24";
+import { Link } from "react-router-dom";
 import { Card } from "../../components/Card";
 import { DataSourceBadge } from "../../components/DataSourceBadge";
 import { PageHeader } from "../../components/PageHeader";
@@ -33,6 +35,8 @@ function fmt(v: number | null | undefined, unit: string): string {
   if (unit === "per_hour") return `${fmtNum(v)}/h`;
   return fmtNum(v);
 }
+
+type Report = ReportBase & ReportV24;
 
 function Analysis({ a }: { a: Report["dea"] }) {
   return (
@@ -131,6 +135,59 @@ function Body({ r }: { r: Report }) {
         </Card>
       </div>
 
+      <div className="rpt-two">
+        <Card title="Missing parcels">
+          {r.missing_parcels ? (
+            <dl className="rpt-kv tabular" data-testid="report-missing">
+              <dt>Flagged missing today</dt>
+              <dd>{r.missing_parcels.flagged}</dd>
+              <dt>Still missing</dt>
+              <dd>{r.missing_parcels.missing_open}</dd>
+              <dt>Found by a bag search</dt>
+              <dd>
+                {r.missing_parcels.found} ({r.missing_parcels.found_first_search} on the first search)
+              </dd>
+              <dt>Stowed late (was in the hamper)</dt>
+              <dd>{r.missing_parcels.stowed_late}</dd>
+              <dt>Left with the wrong route</dt>
+              <dd>{r.missing_parcels.left_with_wrong_route}</dd>
+              <dt>FSAF (wrong-bag scans, caught)</dt>
+              <dd>{r.missing_parcels.fsaf_today}</dd>
+            </dl>
+          ) : (
+            <p className="muted">Not in this report.</p>
+          )}
+          <p className="muted rpt-small">
+            A parcel stow buffered for 60+ minutes counts as missing. <Link to="/missing-parcels">Missing parcels →</Link>
+          </p>
+        </Card>
+        <Card title="PM handover">
+          {r.pm_shift ? (
+            <>
+              <p className="muted rpt-small tabular" style={{ marginTop: 0 }}>
+                {r.pm_shift.trucks} yard truck(s) today.
+              </p>
+              {r.pm_shift.handover.length === 0 ? (
+                <p className="muted" data-testid="report-handover-empty">
+                  Nothing handed over. The handover is written when the PM associate goes off shift.
+                </p>
+              ) : (
+                <ul className="rpt-list" data-testid="report-handover">
+                  {r.pm_shift.handover.map((h, i) => (
+                    <li key={i}>{h}</li>
+                  ))}
+                </ul>
+              )}
+            </>
+          ) : (
+            <p className="muted">Not in this report.</p>
+          )}
+          <p className="muted rpt-small">
+            <Link to="/pm-shift">PM shift & yard →</Link>
+          </p>
+        </Card>
+      </div>
+
       <Card title="Tomorrow">
         <div className="rpt-two rpt-two--flat">
           <dl className="rpt-kv tabular">
@@ -200,6 +257,9 @@ export function ShiftReport() {
             <button className="button button--sm" onClick={() => q.refetch()} disabled={q.isFetching}>
               {q.isFetching ? "Refreshing…" : "Refresh"}
             </button>
+            <a className="button button--sm" href={REPORT_PDF_URL} download data-testid="report-pdf">
+              Download PDF
+            </a>
             <button className="button button--primary button--sm" onClick={() => window.print()} data-testid="report-print">
               Print
             </button>

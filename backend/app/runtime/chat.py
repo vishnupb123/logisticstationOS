@@ -155,6 +155,55 @@ def grounded(answer: str, facts: list[str]) -> bool:
 _TOPICS = (
     ("dea", r"\b(dea|delivery estimate|rollover|rolled over|roll over|missed packages?)\b"),
     ("otd", r"\b(otd|on.time depart\w*|departures?|left late|late routes?)\b"),
+    # v2.1 topics (owner-described processes) — specific before generic
+    (
+        "trip",
+        r"\b(where is|track\w*|location of)\b.*\blh-[a-z0-9]+\b|\blh-[a-z0-9]+\b.*\b(where|status|location|eta)\b",
+    ),
+    (
+        "weather",
+        r"\b(weather|forecast\w*|wind[sy]?|gales?|storms?|rain\w*|fog\w*|sea state|rough sea|wave height|crossing conditions?)\b",
+    ),
+    # v2.3: who does what, the TPH calculator, wave progress
+    (
+        "who_does_what",
+        r"\b(who does what|on (their|its) own|without (an? )?approval|need\w* (an? )?approval|"
+        r"floor instructions?|done on the floor|physical (actions?|changes?|tasks?))\b",
+    ),
+    ("tph", r"\b(tph|sph|hours to bridge|throughput per hour)\b"),
+    # v2.4: missing (stow-buffered) parcels, the PM shift, the next-shift pack
+    (
+        "missing_parcels",
+        r"\b(missing (parcels?|packages?)|stow.?buffered|which bags?|bag search|search (the )?bags|"
+        r"find (the|a|that) (parcel|package)|fsaf|parcel locator)\b",
+    ),
+    (
+        "pm_shift",
+        r"\b(pm shift|pm associate|pallet trucks?|skip trucks?|compactor|cardboard|"
+        r"bag locations?|refill\w* (the )?bags|handover|handed over|yard trucks?|"
+        r"gtdr phases?|outside phase|inside phase)\b",
+    ),
+    (
+        "next_shift",
+        r"\b(next.?shift( pack)?|shift pack|tomorrow'?s shift|night shift plan)\b",
+    ),
+    (
+        "wave_progress",
+        r"\b(waves? (at risk|progress)|at.risk waves?|pick (and|&) stage progress|"
+        r"staging progress)\b",
+    ),
+    ("departures", r"\b(swipe[sd]?|swiping|swipe.?to.?finish|stf|carts? scanned|wave end)\b"),
+    (
+        "flow_balance",
+        r"\b(flow balance|smalls?( first)?|load more small\w*|slow (the )?loaders?|crashers?|loaders?|stop (a |the )?belt)\b",
+    ),
+    ("noncon", r"\b(non.?con\w*|nc (cage|line|belt)|flexi belt|oversized?|heavy.?bulky)\b"),
+    (
+        "aisles",
+        r"\b(aisles? per stower|stower coverage|hampers?|stow assignments?|which aisles?)\b",
+    ),
+    ("fast_start", r"\b(fast.?start)\b"),
+    ("sequencing", r"\b(sequenc\w*|induct end|route codes?)\b"),
     # v2 topics (HANDOFF_V2 §10.1) — specific before generic
     (
         "labor_plan",
@@ -254,6 +303,14 @@ def parse(msg: str) -> tuple[Intent, dict]:  # noqa: C901
         return "approve", {"all": "all" in t, "id": _num(t, -1)}
     if re.search(r"\b(dismiss|reject)\b", t):
         return "dismiss", {"all": "all" in t, "id": _num(t, -1)}
+    # flow-balance asks to the induct loaders (before session controls: "pause belt 2"
+    # is a floor action, not "pause the simulation")
+    if re.search(
+        r"\b(load (more )?smalls?|smalls? first|regular mix|back to regular|slow (down )?(the )?"
+        r"loaders?|loaders? (to )?slow|normal pace|(stop|pause) (a |the )?belt|belt \w+ (stop|pause))",
+        t,
+    ) and not re.search(r"^(how|what|when|why|is|are|did|show)\b", t):
+        return "action", {"text": t, "route": route, "kind": "flow"}
     if re.search(
         r"\b(pause|resume|faster|slower|speed|autopilot|copilot|advise mode|observe mode)\b", t
     ):
@@ -388,7 +445,8 @@ class StationAssistant:
                 "I can answer questions and act on the live (simulated) station. Try:\n"
                 '• "status" · "what\'s at risk?" · "DEA" / "OTD" / "stow WIP" · "late drivers" · '
                 '"late trucks" · "where is R-012?" · "labor" · "high value"\n'
-                '• "fix stow WIP" · "protect DEA" · "protect OTD" — the agents plan and act\n'
+                '• "fix stow WIP" · "protect DEA" · "protect OTD" — the agents recommend, '
+                "you approve\n"
                 '• "prioritise R-012" · "move R-031 to the next wave" · "notify late drivers" · '
                 '"standby for R-045" · "remind drivers to swipe" · "VET 3 stowers" · '
                 '"move 1 problem solve to stow" · "open spare line" · "extend pick start 15" · '
@@ -508,9 +566,14 @@ class StationAssistant:
                 + (f", projected {r['driver_late_by']:.0f} min late" if r["driver_late_by"] else "")
                 + ")"
             )
+        if r.get("swipe_pending"):
+            parts.append(
+                f"van left the yard {r['left_yard_at']} with every cart scanned but the driver "
+                f"hasn't swiped to finish — still staged in the system (wave {r['wave_window']})"
+            )
         if r["departed_at"]:
             parts.append(
-                f"departed {r['departed_at']}"
+                f"swiped to finish (departed) {r['departed_at']}"
                 + (
                     f" ({r['depart_late_minutes']:.0f} min late)"
                     if r["depart_late_minutes"]
@@ -612,9 +675,26 @@ class StationAssistant:
                 "work_items": lambda: explain_v2.work_items(tw),
                 "ageing": lambda: explain_v2.ageing(tw),
                 "cycles": lambda: explain_v2.cycles(tw),
+                "departures": lambda: explain_v2.departures(tw),
+                "flow_balance": lambda: explain_v2.flow_balance(tw),
+                "noncon": lambda: explain_v2.noncon(tw),
+                "aisles": lambda: explain_v2.aisles(tw),
+                "fast_start": lambda: explain_v2.fast_start(tw),
+                "sequencing": lambda: explain_v2.sequencing(tw),
+                "trip": lambda: explain_v2.trip(tw, text),
+                "weather": lambda: explain_v2.weather(tw, text),
+                "who_does_what": lambda: explain_v2.who_does_what(tw),
+                "tph": lambda: explain_v2.tph(tw),
+                "wave_progress": lambda: explain_v2.wave_progress(tw),
+                "missing_parcels": lambda: explain_v2.missing_parcels(tw),
+                "pm_shift": lambda: explain_v2.pm_shift(tw),
+                "next_shift": lambda: explain_v2.next_shift(tw),
             }
             if topic in v2:
-                return v2[topic]()
+                out = v2[topic]()
+                if out is not None:
+                    return out
+                return explain.trucks(tw, text)
             if topic == "decisions":
                 return explain.decisions_summary(tw, loop)
             return explain.shift(tw, loop)
@@ -756,10 +836,38 @@ class StationAssistant:
         return ChatReply(intent="yard", reply=reply)
 
     def _goal(self, risk_type: str, label: str, intent: Intent) -> ChatReply:
+        """v2.3: a chat goal is answered with a *recommendation*. The agents
+        cannot fix stow WIP or the induct rate themselves — those are what
+        people do on the floor — so the reply says what to do, who does it and
+        what needs approval; nothing changes until it is approved and (for the
+        physical part) done on the floor. Driver / DSP messages may go out."""
+        from app.simulation.station_ops.action_policy import describe
+
         a = self.s.loop.handle_goal(self.s.twin, risk_type, label)
-        txt = f"{a.agent_label} on it — {a.rationale}"
+        txt = f"{a.agent_label} looked at it — {a.rationale}"
         if a.applied_effects:
-            txt += " Applied to the simulated station: " + "; ".join(a.applied_effects) + "."
+            txt += " Sent without approval (driver / DSP messages): " + "; ".join(a.applied_effects)
+            txt += "."
+        if a.status == "pending" and a.chosen_interventions:
+            floor = [i for i in a.chosen_interventions if describe(i.kind)["class"] == "floor"]
+            system = [i for i in a.chosen_interventions if describe(i.kind)["class"] == "system"]
+            txt += (
+                f" Recommended: {a.chosen}. Nothing has changed yet — it is waiting for your "
+                f"approval (recommendation #{a.id} in the Agent Console / Work Items)."
+            )
+            if floor:
+                txt += (
+                    " This is a physical change: approving it gives the floor an instruction "
+                    "(" + "; ".join(describe(i.kind)["label"].lower() for i in floor) + "). "
+                    "StationOS shows the change once it is marked done on the floor, then "
+                    "checks whether the expected effect shows up in the data."
+                )
+            if system:
+                txt += (
+                    " The system part ("
+                    + "; ".join(describe(i.kind)["label"].lower() for i in system)
+                    + ") is applied when you approve."
+                )
         elif a.advisory:
             txt += " " + a.advisory
         return ChatReply(intent=intent, reply=txt, actions=[a.model_dump(mode="json")])
@@ -824,18 +932,8 @@ class StationAssistant:
                                 )
                             )
                         )
-                if r.risk_type == "driver_no_show":
-                    for rid in r.evidence.get("routes", []):
-                        acted.append(
-                            tw.apply(
-                                Intervention(
-                                    kind="reassign_standby",
-                                    target=rid,
-                                    at_minute=tw.now_minute,
-                                    source="chat",
-                                )
-                            )
-                        )
+                # a standby driver is a system change that needs approval (v2.3):
+                # recommended below, never applied from chat
                 if r.risk_type == "traffic_incident":
                     acted.append(
                         tw.apply(
@@ -852,7 +950,8 @@ class StationAssistant:
                     )
             self.s._cache = None
         has_route_risk = any(r.risk_type == "routes_at_risk" for r in risks)
-        if not acted and not has_route_risk:
+        no_show = any(r.risk_type == "driver_no_show" for r in risks)
+        if not acted and not has_route_risk and not no_show:
             return ChatReply(
                 intent="protect_otd",
                 reply="No departure risk detected right now — "
@@ -867,6 +966,10 @@ class StationAssistant:
                 + "."
             ),
         )
+        if no_show:
+            g = self._goal("driver_no_show", "Driver no-show (chat request)", "protect_otd")
+            reply.reply += " " + g.reply
+            reply.actions += g.actions
         if has_route_risk:
             g = self._goal("routes_at_risk", "Staging risk (chat request)", "protect_otd")
             reply.reply += " " + g.reply
@@ -875,6 +978,23 @@ class StationAssistant:
 
     def _parse_action(self, t: str, route: str | None) -> Intervention | None:  # noqa: C901
         n = _num(t, 1)
+        # flow balance (owner-described): talk to the induct loaders first
+        if re.search(r"regular mix|back to regular", t):
+            return Intervention(kind="induct_mix", target="regular")
+        if re.search(r"load (more )?smalls?|smalls? first", t):
+            return Intervention(kind="induct_mix", target="smalls")
+        if re.search(r"normal pace", t):
+            return Intervention(kind="pace_induct", target="normal")
+        if re.search(r"slow (down )?(the )?loaders?|loaders? (to )?slow", t):
+            return Intervention(kind="pace_induct", target="slow")
+        belt = re.search(r"(?:stop|pause) (?:a |the )?belt\s*(?:l|line\s*)?(\d)?", t)
+        if belt:
+            mins = re.search(r"(\d+)\s*min", t)
+            return Intervention(
+                kind="pause_belt",
+                target=belt.group(1) or None,
+                amount=float(mins.group(1)) if mins else 15,
+            )
         if re.search(r"force.?induct", t):
             return Intervention(kind="force_induct", amount=min(30, max(5, _num(t, 15))))
         if re.search(r"change (the )?cycle", t):
@@ -914,7 +1034,7 @@ class StationAssistant:
             aisle = re.search(r"\b([ab])\s?-?(\d{1,2})\b", t)
             if aisle:
                 return Intervention(
-                    kind="direct_sweep", target=f"{aisle.group(1).upper()}{int(aisle.group(2)):02d}"
+                    kind="direct_sweep", target=f"{aisle.group(1).upper()}{int(aisle.group(2))}"
                 )
             if route:
                 r = self.s.twin.route_by_id(route)
@@ -993,7 +1113,7 @@ class StationAssistant:
         if ("standby" in t or "backup" in t or "rescue" in t) and route:
             return Intervention(kind="reassign_standby", target=route)
         if "swipe" in t:
-            return Intervention(kind="notify_swipe_finish")
+            return Intervention(kind="notify_swipe_finish", target=route)
         if "notify" in t or "remind" in t:
             target = route or ("all" if "all" in t else "late")
             return Intervention(kind="notify_drivers", target=target)
@@ -1048,6 +1168,18 @@ class StationAssistant:
             )
         rec = self._apply(iv)
         noop = rec["effect"].startswith("no-op")
+        if rec.get("floor"):
+            # v2.3: a physical change — the person asked for it, the floor does it
+            return ChatReply(
+                intent="action",
+                actions=[rec],
+                reply=(
+                    "That is a physical change, so I've issued a floor instruction: "
+                    + rec["effect"]
+                    + ". Mark it done (Work Items → Floor) once it has happened on the floor — "
+                    "StationOS reflects it then, and checks the effect in the data."
+                ),
+            )
         return ChatReply(
             intent="action",
             actions=[rec],

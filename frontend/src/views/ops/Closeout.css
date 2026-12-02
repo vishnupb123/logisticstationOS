@@ -89,3 +89,24 @@
   color: var(--text-muted);
   margin-top: 4px;
 }
+
+.co-plan-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.co-plan-badge {
+  text-transform: none;
+  font-size: 12px;
+}
+
+.co-why {
+  font-size: 13px;
+  margin: 8px 0 0;
+}
+
+.dt tr.row-recommended td {
+  background: color-mix(in srgb, var(--status-good) 7%, transparent);
+}

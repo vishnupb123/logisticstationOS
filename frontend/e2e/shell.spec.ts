@@ -28,6 +28,9 @@ const ROUTES: { path: string; heading: string; badge: RegExp }[] = [
   { path: "/report", heading: "Shift report", badge: /simulated run/i },
   { path: "/plan-vs-actual", heading: "Plan vs. actual", badge: /simulated run/i },
   { path: "/rotation", heading: "Shift rotation", badge: /simulated run/i },
+  { path: "/pm-shift", heading: "PM shift & yard", badge: /simulated run/i },
+  { path: "/missing-parcels", heading: "Missing parcels", badge: /simulated run/i },
+  { path: "/next-shift", heading: "Next shift", badge: /simulated run/i },
 ];
 
 test("backend health is shown as operational in the top bar", async ({ page }) => {
@@ -49,6 +52,9 @@ test("/ opens the Command Center; removed pages are gone from the navigation", a
   await expect(page).toHaveURL(/\/command$/);
   const nav = page.getByRole("navigation", { name: "Primary" });
   await expect(nav).toContainText("Close-out & Tomorrow");
+  for (const added of ["PM shift & yard", "Missing parcels", "Next shift"]) {
+    await expect(nav.getByText(added, { exact: true })).toHaveCount(1);
+  }
   for (const gone of ["Station Overview", "Truckfile & Ferries", "Cycle-1 Live Twin"]) {
     await expect(nav.getByText(gone, { exact: true })).toHaveCount(0);
   }

@@ -68,6 +68,19 @@ RiskType = Literal[
     "late_volume_at_pick_start",
     "opportunity_window_closing",
     "rotation_violation",
+    # v2.1 (owner-described processes)
+    "induct_behind_stow",
+    "flow_balance_restored",
+    "stow_coverage_gap",
+    "induct_fast_start_missed",
+    "late_trailer_after_cut",
+    # v2.2: weather on the linehaul network (synthetic forecast)
+    "linehaul_weather_risk",
+    # v2.3: the agents' hourly truckfile refresh, and a drafted plan waiting for a person
+    "truckfile_refresh_due",
+    "plan_awaiting_approval",
+    # v2.4: a stow-buffered parcel not stowed within 60 min (missing)
+    "parcel_missing",
 ]
 
 OWNER: dict[str, AgentName] = {
@@ -110,6 +123,15 @@ OWNER: dict[str, AgentName] = {
     "late_volume_at_pick_start": "outbound",
     "opportunity_window_closing": "planning",
     "rotation_violation": "planning",
+    "induct_behind_stow": "sort_stow",
+    "flow_balance_restored": "sort_stow",
+    "stow_coverage_gap": "sort_stow",
+    "induct_fast_start_missed": "sort_stow",
+    "late_trailer_after_cut": "inbound",
+    "linehaul_weather_risk": "inbound",
+    "truckfile_refresh_due": "planning",
+    "plan_awaiting_approval": "planning",
+    "parcel_missing": "quality",
 }
 
 AGENT_LABEL: dict[str, str] = {
@@ -203,14 +225,16 @@ def stow_rate_per_min(twin: StationOpsTwin) -> float:
 def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]:  # noqa: C901
     c = twin.config
     now = twin.now_minute
-    cutoff = twin.cutoff / 60
+    # the induct deadline is induct end: the supervisor then requests sequencing
+    # and the cycle's induct closes (pick & stage starts after sequencing)
+    cutoff = twin.induct_end / 60
     risks: list[Risk] = []
     ps = snap.package_status
 
     def add(**kw) -> None:
         risks.append(Risk(detected_at_minute=now, **kw))
 
-    if not twin.pick_started:
+    if not twin.induct_closed:
         start = max(now, c.induct.start_minute)
         minutes_left = max(0.0, cutoff - start)
         n_lines = max(1, len(_staffed_lines(twin)))
@@ -244,8 +268,8 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
                 metric="dea",
                 projected_impact=volume,
                 summary=f"{len(late)} delayed linehaul(s) ({volume} pkgs) projected to finish "
-                f"induct after pick start {clock(cutoff)}: {trips}. Unhandled, this volume "
-                "rolls over.",
+                f"induct after induct end {clock(cutoff)} (sequencing): {trips}. Unhandled, "
+                "this volume rolls over.",
                 evidence={
                     "trips": [
                         {
@@ -256,7 +280,8 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
                         }
                         for p, e, r in late
                     ],
-                    "pick_start": clock(cutoff),
+                    "pick_start": clock(twin.cutoff / 60),
+                    "induct_end": clock(cutoff),
                 },
             )
         if len(twin.yard) >= 2:
@@ -291,7 +316,7 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
                 category=EvidenceCategory.PREDICTION,
                 metric="dea",
                 projected_impact=short,
-                summary=f"Induct backlog + inbound before pick start = {induct_work} pkgs vs "
+                summary=f"Induct backlog + inbound before induct end = {induct_work} pkgs vs "
                 f"capacity {int(cap)} ({n_lines} staffed line(s), net of known down time): "
                 f"~{short} pkgs projected to roll over.",
                 evidence={"induct_work": induct_work, "induct_capacity": int(cap)},
@@ -325,9 +350,9 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
                 category=EvidenceCategory.PREDICTION,
                 metric="dea",
                 projected_impact=stow_short,
-                summary=f"Stow demand to pick start = {stow_work} pkgs vs capacity {int(stow_cap)} "
-                f"({snap.stow['stowers']} stowers + {incoming} VET en route): ~{stow_short} pkgs "
-                "projected unstowed at pick start.",
+                summary=f"Stow demand to the end of the stow drain = {stow_work} pkgs vs capacity "
+                f"{int(stow_cap)} ({snap.stow['stowers']} stowers + {incoming} VET en route): "
+                f"~{stow_short} pkgs projected unstowed when sequencing closes the cycle.",
                 evidence={"stow_work": stow_work, "stow_capacity": int(stow_cap)},
             )
 
@@ -378,6 +403,7 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
                 )
 
         risks += _sort_v2(twin, snap, now, cutoff)
+        risks += _flow_v21(twin, snap, now, cutoff, settled)
 
         pq = snap.induct["problem_queue"]
         if pq > 40:
@@ -388,7 +414,7 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
                 metric="dea",
                 projected_impact=pq,
                 summary=f"{pq} packages waiting at problem solve — each rolls over if not "
-                "re-inducted before pick start.",
+                "re-inducted before induct end (sequencing).",
                 evidence={"queue": pq},
             )
 
@@ -414,7 +440,7 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
         if d.state not in ("off_duty", "en_route") or d.standby:
             continue
         r = twin.routes[d.route]
-        if r.departed_at is not None or r.driver != d.idx:
+        if r.left_at is not None or r.driver != d.idx:
             continue
         overdue = d.leave_at is None and twin.env.now > twin.planned_leave(d) + 15 * 60
         if overdue and d.notified_at is not None and twin.env.now > d.notified_at + 15 * 60:
@@ -498,7 +524,7 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
         if d.state in ("off_duty", "en_route")
         and not d.standby
         and twin.routes[d.route].driver == d.idx
-        and twin.routes[d.route].departed_at is None
+        and twin.routes[d.route].left_at is None
         and twin.driver_late_by(d) > twin.config.dispatch.standby_lead_minutes + 10
         and twin.standby_remaining.get(d.dsp, 0) > 0
     ]
@@ -514,20 +540,31 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
             + " — standby reassignment beats waiting.",
             evidence={"routes": very_late},
         )
-    pending_swipe = sum(
-        1
-        for d in twin.drivers
-        if d.return_at and d.return_at <= twin.env.now and d.swiped_at is None
-    )
-    if pending_swipe:
+    # a van that left with every cart scanned but no swipe to finish is still
+    # "staged" in the system — it only departs (OTD) when the driver swipes
+    unswiped = [
+        r
+        for r in twin.routes
+        if r.swipe_pending and r.left_at is not None and twin.env.now - r.left_at >= 60
+    ]
+    if unswiped:
         add(
             risk_type="pending_swipe",
-            severity="info",
+            severity="critical"
+            if any(r.planned_depart - twin.env.now < 5 * 60 for r in unswiped)
+            else "warning",
             category=EvidenceCategory.OBSERVATION,
-            metric="swipe_compliance",
-            projected_impact=pending_swipe,
-            summary=f"{pending_swipe} returned driver(s) haven't swiped to finish.",
-            evidence={"count": pending_swipe},
+            metric="otd",
+            projected_impact=len(unswiped),
+            summary="Carts scanned but no swipe to finish: "
+            + ", ".join(
+                f"{r.route_id} (wave ends {clock(r.planned_depart / 60)})" for r in unswiped[:5]
+            )
+            + " — the route stays staged and turns into a late departure after its wave ends.",
+            evidence={
+                "routes": [r.route_id for r in unswiped],
+                "reminded": [r.route_id for r in unswiped if r.swipe_reminded_at is not None],
+            },
         )
 
     # --- quality & HV agent ------------------------------------------------------
@@ -571,6 +608,7 @@ def detect_risks(twin: StationOpsTwin, snap: StationOpsSnapshot) -> list[Risk]: 
     risks.extend(_floor_and_yard(twin, now))
     risks.extend(_floor_v2(twin, now))
     risks.extend(_closeout(twin, now))
+    risks.extend(_weather(twin, now))
     return risks
 
 
@@ -606,7 +644,7 @@ def _floor_and_yard(twin: StationOpsTwin, now: float) -> list[Risk]:
     for p in twin.pkgs:
         if p.status == "left_behind" and p.left_reason == "bag_not_loaded":
             r = twin.routes[p.route]
-            if r.departed_at is None and r.aisle not in twin.sweeping:
+            if r.left_at is None and r.aisle not in twin.sweeping:
                 bags.setdefault(r.route_id, (r, 0))
                 bags[r.route_id] = (r, bags[r.route_id][1] + 1)
     pending = [(r, n) for r, n in bags.values() if r.aisle not in twin.sweep_priority]
@@ -662,6 +700,98 @@ def _floor_and_yard(twin: StationOpsTwin, now: float) -> list[Risk]:
                 evidence={"waiting": waiting, "backlog_minutes": round(backlog / 60, 1)},
             )
         )
+    return out
+
+
+def _flow_v21(
+    twin: StationOpsTwin, snap: StationOpsSnapshot, now: float, cutoff: float, settled: bool
+) -> list[Risk]:
+    """Owner-described floor practice (2026-11-18): keep induct and stow in
+    balance with the loaders (smalls first / slow down) before stopping a
+    belt; keep every stower on 2–3 aisles; every belt inducting within the
+    fast-start window."""
+    c = twin.config
+    st = c.settings
+    out: list[Risk] = []
+
+    def add(**kw) -> None:
+        out.append(Risk(detected_at_minute=now, **kw))
+
+    wip = snap.stow["wip_minutes"]
+    lo, hi = st.stow_wip_lower_min, st.stow_wip_upper_min
+    ifph, sfph = twin.induct_fph(), twin.stow_fph()
+    waiting = len(twin.induct_q)
+    if (
+        settled
+        and wip < 999
+        and wip < lo
+        and twin.induct_mix == "regular"
+        and waiting >= 80
+        and sfph > 0
+        and ifph < 0.95 * sfph
+        and now < cutoff - 30
+    ):
+        add(
+            risk_type="induct_behind_stow",
+            severity="warning",
+            category=EvidenceCategory.CALCULATED,
+            metric="dea",
+            projected_impact=int(sfph - ifph),
+            summary=f"Induct FPH {ifph:,.0f} is below Stow FPH {sfph:,.0f} with {waiting:,} "
+            f"packages waiting — Stow WIP {wip:.1f} min is under the {lo:.0f} min threshold "
+            "(flow imbalance). Ask the induct loaders to load more smalls than mediums/OVs until "
+            "WIP is back in band.",
+            evidence={"induct_fph": round(ifph), "stow_fph": round(sfph), "wip": wip},
+        )
+    restore = []
+    if twin.induct_mix == "smalls" and (wip >= lo or waiting < 40 or now >= cutoff - 30):
+        restore.append("induct_mix")
+    if twin.induct_pace < 1.0 and (wip <= hi or now >= cutoff - 45):
+        restore.append("pace_induct")
+    if restore and settled:
+        add(
+            risk_type="flow_balance_restored",
+            severity="info",
+            category=EvidenceCategory.CALCULATED,
+            metric="dea",
+            projected_impact=0,
+            summary=f"Stow WIP {wip:.1f} min is back in the {lo:.0f}–{hi:.0f} min band — return "
+            "the loaders to the regular way.",
+            evidence={"restore": restore, "wip": wip},
+        )
+    aps = twin.aisles_per_stower()
+    _, max_aisles = c.stow.aisles_per_stower
+    if (
+        aps is not None
+        and aps > max_aisles
+        and now >= c.induct.start_minute + 20
+        and now < cutoff - 60
+    ):
+        add(
+            risk_type="stow_coverage_gap",
+            severity="warning",
+            category=EvidenceCategory.CALCULATED,
+            metric="dea",
+            projected_impact=int((aps - max_aisles) * len(twin.stow_assignment)),
+            summary=f"{len(twin.active_aisles())} active aisles for {len(twin.stow_assignment)} "
+            f"stowers = {aps:.1f} aisles per stower (the rule is {max_aisles}, at least "
+            f"{c.stow.aisles_per_stower[0]}) — hampers wait while stowers walk.",
+            evidence={"aisles_per_stower": round(aps, 1), "stowers": len(twin.stow_assignment)},
+        )
+    start = c.induct.start_minute
+    if start + st.fast_start_minutes <= now < start + st.fast_start_minutes + 20:
+        missed = [r["line"] for r in twin.fast_start()["lines"] if r["status"] == "missed"]
+        if missed:
+            add(
+                risk_type="induct_fast_start_missed",
+                severity="warning",
+                category=EvidenceCategory.OBSERVATION,
+                metric="dea",
+                projected_impact=len(missed),
+                summary=f"Induct fast start missed on {', '.join(missed)}: no package inducted "
+                f"within {st.fast_start_minutes:.0f} min of induct start.",
+                evidence={"lines": missed},
+            )
     return out
 
 
@@ -856,8 +986,8 @@ def _floor_v2(twin: StationOpsTwin, now: float) -> list[Risk]:
                 evidence={"pending": len(pend)},
             )
         )
-    cutoff = twin.cutoff / 60
-    if not twin.pick_started and cutoff - 30 <= now < cutoff and twin.force_until is None:
+    cutoff = twin.induct_end / 60
+    if not twin.induct_closed and cutoff - 30 <= now < cutoff and twin.force_until is None:
         floor = sum(
             1
             for p in twin.pkgs
@@ -873,12 +1003,41 @@ def _floor_v2(twin: StationOpsTwin, now: float) -> list[Risk]:
                     projected_impact=floor,
                     detected_at_minute=now,
                     summary=f"{floor} package(s) still waiting for induct {cutoff - now:.0f} min "
-                    "before pick start — they will miss the cycle unless force-inducted or the "
-                    "cut moves.",
+                    "before induct end (sequencing) — they will miss the cycle unless "
+                    "force-inducted or the cut moves.",
                     evidence={"on_floor": floor, "phase": "before"},
                 )
             )
-    elif twin.pick_started and not twin.departures_done:
+    if twin.induct_closed and not twin.departures_done and not twin._forcing():
+        # a late trailer unloading after the cut: force-inducting it sends its
+        # packages straight to routes that haven't left (or tomorrow's cycle)
+        last_wave = max((r.planned_depart for r in twin.routes), default=0)
+        late_t = [
+            (c.linehauls[i], tr)
+            for i, tr in enumerate(twin.trips)
+            if tr.yard_at is not None
+            and tr.yard_at > twin.induct_end
+            and tr.unloaded_at is None
+            and not c.linehauls[i].cancelled
+        ]
+        if late_t and twin.env.now < last_wave - 30 * 60:
+            vol = sum(p.volume for p, _ in late_t)
+            out.append(
+                Risk(
+                    risk_type="late_trailer_after_cut",
+                    severity="warning",
+                    category=EvidenceCategory.OBSERVATION,
+                    metric="dea",
+                    projected_impact=vol,
+                    detected_at_minute=now,
+                    summary=f"{len(late_t)} late trailer(s) unloading after the cut "
+                    f"({', '.join(p.trip_id for p, _ in late_t)}, {vol} pkgs) while routes are "
+                    "still loading — force induct sends their packages straight to routes that "
+                    "haven't left.",
+                    evidence={"trips": [p.trip_id for p, _ in late_t], "volume": vol},
+                )
+            )
+    if twin.pick_started and not twin.departures_done:
         on_floor = sum(
             1 for p in twin.pkgs if p.status == "rolled_over" and p.arrived_at is not None
         )
@@ -897,6 +1056,53 @@ def _floor_v2(twin: StationOpsTwin, now: float) -> list[Risk]:
                     evidence={"on_floor": on_floor, "phase": "after"},
                 )
             )
+    return out
+
+
+def _weather(twin: StationOpsTwin, now: float) -> list[Risk]:
+    """Weather on today's inbound linehauls still on their way (v2.2).
+
+    Reads the public forecast along each trip's remaining route at the times
+    the trip expects to be there (``weather.route_weather``) — never the true
+    delay. A trip already on the watch list is not raised again."""
+    from app.simulation.station_ops.tracking import _journey, _legs
+    from app.simulation.station_ops.weather import route_weather
+
+    out: list[Risk] = []
+    if twin.departures_done:
+        return out
+    hits = []
+    for i, p in enumerate(twin.config.linehauls):
+        tr = twin.trips[i]
+        if p.cancelled or tr.yard_at is not None or not p.legs or p.trip_id in twin.watch:
+            continue
+        legs = _legs(p.legs, p.via_ferry, p.known_delay(now))
+        status, _, pos = _journey(legs, now)
+        wx = route_weather(twin, legs, now, pos)
+        r = wx["risk"]
+        if r and r["severity"] >= 2:
+            hits.append((p, r, wx["alerts"][0]["text"] if wx["alerts"] else r["text"]))
+    if hits:
+        worst = max(r["severity"] for _, r, _ in hits)
+        out.append(
+            Risk(
+                risk_type="linehaul_weather_risk",
+                severity="warning" if worst >= 3 else "info",
+                category=EvidenceCategory.PREDICTION,
+                metric="dea",
+                projected_impact=sum(p.volume for p, _, _ in hits),
+                detected_at_minute=now,
+                summary=f"Weather forecast on {len(hits)} inbound linehaul route(s) "
+                f"({'; '.join(f'{p.trip_id}: {a}' for p, _, a in hits[:3])}) — watch "
+                "them, ask the carrier for an updated ETA and pre-plan the unload sequence "
+                "in case they land late.",
+                evidence={
+                    "trips": [p.trip_id for p, _, _ in hits],
+                    "risk": {p.trip_id: r["text"] for p, r, _ in hits},
+                    "provenance": "proposed",
+                },
+            )
+        )
     return out
 
 

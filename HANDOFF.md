@@ -14,7 +14,122 @@ Last updated: 2026-11-13 (v2 built — see §0 and HANDOFF_V2.md). Previously: 2
 
 ---
 
-## 0. Latest session (2026-11-13): StationOS v2 built
+## 0. Latest session (2026-12-02): v2.4 — PM shift, missing parcels, next-shift pack, report PDF
+
+- **PM shift** (`pm_shift.py`, `PmShiftConfig`): one PM associate, a leader rota (night 2 supervisors + 1 manager, morning 1 + 1, PM 1 + 1; times proposed) and yard trucks.
+  - Trucks: tomorrow's linehauls that come today (planned for this evening, or early with no pattern), the pallet truck (trailer swap) and the skip truck (compactor swap).
+  - **GTDR in two phases** per truck: arriving outside → inside, leaving inside → outside. The associate does the phases, then the supervisor files the record. The checklist is generic, not a site SOP (Q32).
+  - The associate's chores in priority order: GTDR, unload early trailers, re-open bag locations, refill bags, pallets, cardboard. Unfinished work becomes the handover.
+  - Early trailers count as "already on the floor" in `known_ofd`. `next_day_config` places them at the station before shift start.
+- **Missing parcels** (`dwell.py`): a parcel stow buffered in the hamper for 60+ min counts as missing only if the parcels that dropped in after it were already stowed. Otherwise it is backlog, not searched.
+  - The bag locator ranks bags from the hamper cluster, using observable data only.
+  - On the twin, the true bag is in the top 3 for ~88 % and the top 5 for ~99 % of cases, against ~34 bags per aisle. That is an upper bound (Q36).
+  - `search_bags` is a floor action. The agents recommend it, and autopilot finds every slip.
+  - Without a search, the parcel leaves in another route's bag (status `wrong_route`, a DEA miss, carried over).
+  - FSAF is now caught by the bag scan (re-scan, right bag).
+- **Final truckfile runs the plan at once** (`build_plan("final truckfile")`). The manager's 18:00 and 21:30 passes rebuild only if something changed.
+  - **Next-shift pack** (`next_shift.py`): volume sources, trucks to come or already here, the three calculators run for tomorrow, plan / VET / VTO / rotation, leaders, the PM handover, and rule-based risks with mitigations. It has a PDF.
+  - **Shift report PDF** (`report_pdf.py`): 12 sections in plain language. Every metric shows its target, met or missed, and what it means.
+- API (`/pm-shift`, `/missing-parcels`, `/missing-parcels/{id}/search`, `/next-shift`, `/next-shift.pdf`, `/report.pdf`). New pages `/pm-shift`, `/missing-parcels`, `/next-shift`, plus a report PDF button. Assistant topics `missing_parcels`, `pm_shift`, `next_shift` (eval: 33 questions). Tests: `tests/simulation/test_v24_pm_dwell.py`, `e2e/v2_4.spec.ts`.
+- **Benchmark** (seed 2, same harness as v2.3):
+
+  | Scenario | DEA | OTD |
+  |---|---|---|
+  | normal | .997 → .997 | .912 → .962 |
+  | ferry | .882 → .931 | .912 → .962 |
+  | outage | .750 → .996 | .912 → .975 |
+  | labour shortage | .993 → .997 | .912 → .962 |
+  | peak | .695 → .992 | .912 → .975 |
+  | dispatch | — | .700 → .924 |
+  | pitch | .883 → .937 | .875 → .963 |
+
+  - Missing parcels found on autopilot: every one in every scenario (observe finds none).
+  - Peak stow WIP compliance under autopilot is volatile across seeds (.08 / .52 / .12 / .68 for seeds 2–5). Turning the v2.4 features off does not restore v2.3's .60, so treat it as noise in that metric, not a v2.4 effect. Worth a look.
+
+## 0-prev. Session (2026-12-01): v2.3 — who does what, people, calculators, shift plan
+
+- **Action policy** (`action_policy.py`, ADR-0009 amendment): every action is `auto`, `system` or `floor`.
+  - Physical actions become **floor instructions** (`floor_tasks.py`, work item `floor_action`).
+  - The record changes only when one is marked done on the floor. The effect is then checked after 15 min (seen / not seen).
+  - On autopilot the simulated floor team does it after a per-action lag (0–6 min, `floor_lag`), and counterfactual plans schedule floor levers with the same lag.
+- **Chat goals only recommend** (`loop.handle_goal(..., recommend=True)`). A standby driver from "protect OTD" is a recommendation too.
+- **People.** `associates.py` gives synthetic previous-shift history, this shift by task, and status today (on floor / VET / VTO / absent).
+  - Named moves (`move_associates.params.who`).
+  - A new `swap_associates` lever (slowest loader ↔ a faster loader on shift, at least 12 % faster like for like).
+- **Agents' own upkeep.** An hourly `refresh_truckfile` (auto). On autopilot only, the agents approve the drafted plan on the twin.
+- **Tomorrow's plan** is a draft until approved (`approve_plan`, work item `plan_approval`).
+  - Lean / balanced / safe options on the hourly labour plan, with a recommendation rule (proposed).
+  - VET/VTO are only *recommended* by the plan. The close-out no longer posts them by itself.
+  - Downloadable PDF (`plan_pdf.py`, new base dependency `reportlab`).
+- **Calculators** (`calculators.py`): TPH & sortation HC, pick & stage HC, pick & stage progress per wave. The formulas were reproduced from the owner's sheets.
+- **Assistant:** topics `who_does_what`, `tph` and `wave_progress`; the eval is now 30 questions × 3 days.
+- Open questions Q27–Q31. Tests: `tests/simulation/test_v23_action_policy.py`.
+- **Benchmark** (seed 2, observe → autopilot, agents every 15 sim min plus urgent wake-ups like the live session, floor levers with their lag):
+
+  | Scenario | DEA | OTD |
+  |---|---|---|
+  | normal | .996 → .996 | .912 → .975 |
+  | ferry | .881 → .932 | .912 → .975 |
+  | outage | .750 → .996 | .912 → .975 |
+  | labour shortage | .994 → .991 | .912 → .962 |
+  | peak | .695 → .984 | .912 → .962 |
+  | dispatch | — | .700 → .924 |
+  | pitch | .883 → .931 | .875 → .963 |
+
+  Stow WIP compliance on peak: .79 → .60 (v2.2 was .04).
+  - A harness that steps only every 15 min *without* urgent wake-ups scores OTD ~.92: the cadence matters more than the floor lag.
+  - A flat 8-min floor lag on every floor action double-counted walk time the twin already models and cost ~4 pp OTD. Hence `floor_lag` per kind.
+
+## 0a. Previous session (2026-11-19): v2.2 — linehaul details & weather
+
+- **Trip details like the owner's carrier tool** (`tracking.py`): per-stop arrival / dock / departure with A/M/Y source tags and early/late deltas; handling (live load, live unload, drop trailer, ferry check-in, disembark); load on board; trip details (contract, carrier, tender, transport plan, facility sequence, ferry booking, drivers, documents — synthetic). Trip alerts carry weather, sea state, the delay reason code and needed-by (induct end).
+- **Ferry legs are realistic now:** disembark + drive from the arrival port is distance-based (`plan.PORT_ROAD_MINUTES`: 45 / 175 min), and the sailings moved earlier by the same amount, so every planned arrival — and the simulated day — is unchanged (only the sailing codes changed).
+- **Unaccompanied ferry bookings** ship a detached trailer; a different tractor collects it at the arrival port. Cross-dock stops now dwell 40 min for a live load (`plan.CROSSDOCK_DWELL_MINUTES`; no new RNG draws, so the simulated day is unchanged).
+- **Weather updates & forecast** (`weather.py`, `GET …/weather`): seeded moving systems; conditions at any point and time; station and facility hourly forecast; sea state and sailing risk on both crossings; a weather overlay on the maps with Now/+3h…+12h steps; weather along each trip's remaining route.
+  - Information discipline: the forecast is public; delivery-weather disruptions appear only once observed; the ETA is never changed.
+- **Agents:** `linehaul_weather_risk` (Inbound Agent, `prediction`) → watch the trip (recommendation in advise mode). **Assistant:** a new `weather` topic; the trip answer includes weather on the route. Eval: 27 questions × 3 days.
+- Open questions Q23–Q26. Tests: `tests/simulation/test_v22_weather_linehaul.py`.
+
+## 0b. Earlier session (2026-11-18): v2.1 — owner-described processes
+
+The owner's new screenshots (gitignored `images_new/`) and floor notes led to these changes. See the ADR-0014 amendment and `docs/OPEN_QUESTIONS.md` Q15–Q22.
+
+- **Swipe to finish is the departure.**
+  - Physical leave is `left_at`; system departure (`departed_at`) is the swipe.
+  - A route is late if it swipes after the end of its 20-minute wave.
+  - An unswiped van wakes the agents, who send a reminder.
+- **Timeline:** induct end 09:30, then sequencing (30 min), then pick & stage 10:00.
+- **Breaks and fast start:** breaks 05:30–06:00 (unpaid) and 08:30–09:00 (paid); induct fast start is 7 minutes.
+- **Flow-balance levers:** `induct_mix`, `pace_induct`, `pause_belt`.
+- **Non-conveyables:** NC flexi belt, then the NC cage, then manual stow.
+- **Floor layout:** zones A1–A26 and B1–B68, with aisles of two facing zones.
+- **Stowers:** 2–3 aisles per stower, with per-aisle hampers.
+- **Package sizes and sort-zone slots.**
+- **Trip tracking:** `GET /runtime/sessions/{id}/trips[/{trip_id}]`, built from the announced ETA only.
+- **New agent risks:** `induct_behind_stow`, `flow_balance_restored`, `stow_coverage_gap`, `induct_fast_start_missed`, `late_trailer_after_cut` (force induct while a late trailer unloads), and `pending_swipe` (redefined).
+- **Assistant topics:** departures, flow balance, NC, aisles, fast start, sequencing, trip. The golden eval has 78 cases, 99/99 facts and 0 grounding violations.
+- **Calibration (proposed):** automated line 1400 PPH, 12 stowers, 3 problem solvers.
+
+Measured (seed 2, observe→autopilot; agents step every 15 min or when woken by an urgent event):
+
+| Day | DEA | OTD | Stow WIP compl. | STF in wave |
+|---|---|---|---|---|
+| normal | .996→.997 | .912→.963 | .71→.67 | .91→.96 |
+| ferry | .881→.933 | .912→.963 | .62→.65 | .91→.96 |
+| line outage | .750→.997 | .912→.963 | .67→.75 | .91→.96 |
+| labour shortage | .994→.993 | .912→.950 | .92→.79 | .91→.95 |
+| peak | .695→.993 | .912→.975 | .79→.04 | .91→.97 |
+| dispatch | .996→.996 | .700→.912 | .75→.75 | .70→.91 |
+| pitch | .883→.932 | .875→.963 | .71→.54 | .88→.96 |
+
+**Later the same day (owner decisions):**
+- **Messages need no approval.** Driver and DSP messages (`notify_drivers`, `notify_swipe_finish`) now run without approval in every mode, including advise; they are applied with source `agent_autonomous` (ADR-0009 amendment). Everything else still waits for a supervisor.
+- **No repeated recommendations.** In advise mode, a recommendation already waiting is not raised again each cycle, a new plan for a risk waits until the pending one is decided, and advisories repeat at most every 4 hours. On a pitch day with no approvals, waiting items drop from about 90 to 20.
+- **Trip map on a real basemap.** OpenStreetMap tiles (Leaflet) of the Irish Sea, carrying fictional facilities: the station north of Dublin (not any real site's address), and ports on the Holyhead↔Dublin and Fishguard↔Rosslare crossings. The map is driven by the truckfile: today's trips plus tomorrow's from the close-out truckfile (`GET .../trips?day=today|tomorrow`), positioned by the delay the station knows. Ferry trips now start at their origin port.
+
+**Known trade-off.** The agents buy DEA with extra induct capacity, which pushes Stow WIP above band; peak day is the extreme case (WIP compliance .04). The WIP-compliance weight is proposed (Q12), and the slow-loader and stop-belt candidates exist but the agents rarely choose them.
+
+## 0c. Previous session (2026-11-13): StationOS v2 built
 
 `HANDOFF_V2.md` was implemented end to end. ADRs:
 - ADR-0014: fidelity, metrics, statuses;

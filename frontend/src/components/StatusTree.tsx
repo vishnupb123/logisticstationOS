@@ -80,8 +80,12 @@ const LIST_CAP = 500;
 const PKG_COLS: Column<PackageListItem>[] = [
   { key: "tracking_id", label: "Tracking ID", filter: true },
   { key: "status", label: "Status", filter: true },
-  { key: "cycle", label: "Cycle", filter: true },
+  { key: "size", label: "Size", filter: true, value: (p) => (p.size ? p.size.replace(/_/g, " ").toLowerCase() : "—") },
+  { key: "sort_zone", label: "Sort zone", filter: true, value: (p) => p.sort_zone ?? "—" },
+  { key: "minutes_in_state", label: "Min in status", num: true, value: (p) => p.minutes_in_state ?? "—" },
+  { key: "cluster", label: "Cluster", filter: true, value: (p) => p.cluster ?? "—" },
   { key: "route", label: "Route", filter: true },
+  { key: "cycle", label: "Cycle", filter: true },
   { key: "container", label: "Container", value: (p) => p.container ?? "—" },
   { key: "planned", label: "Planned", value: (p) => (p.planned ? "Planned" : "Unplanned") },
   { key: "location", label: "Location", value: (p) => p.location ?? "—" },

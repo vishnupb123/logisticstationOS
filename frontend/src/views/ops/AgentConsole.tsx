@@ -3,7 +3,8 @@
 // full decision log — reflexes, robust counterfactual plans, arbitration,
 // learned skips — for the live simulated day.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { useEffect } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { type LiveState, runtimeApi, useControl } from "../../api/runtime";
 import { RISK_LABEL } from "../../api/stationOps";
 import { AgentActionLog } from "../../components/AgentActionLog";
@@ -12,6 +13,8 @@ import { DataSourceBadge } from "../../components/DataSourceBadge";
 import { LlmStatusBadge } from "../../components/LlmStatusBadge";
 import { PageHeader } from "../../components/PageHeader";
 import { LiveGate, Pill } from "../../components/live";
+import { InterventionClasses } from "../../components/RecInterventions";
+import { FloorTasksPanel, WhoDoesWhat } from "../../components/WhoDoesWhat";
 
 const AGENTS = [
   { key: "inbound", label: "Inbound Agent", does: "Linehaul & ferry ETAs, yard and unload sequence" },
@@ -52,6 +55,10 @@ function Body({ s }: { s: LiveState }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["live-state"] }),
   });
   const mode = s.agents.mode;
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash) document.getElementById(hash.slice(1))?.scrollIntoView({ block: "start" });
+  }, [hash]);
   return (
     <div className="stack">
       <div className="toolbar-inline">
@@ -97,9 +104,10 @@ function Body({ s }: { s: LiveState }) {
               <li key={p.id}>
                 <span className="tabular">{p.clock}</span>
                 <span className="muted">{p.agent_label}</span>
-                <span className="work-items__title">
-                  <strong>{p.chosen}</strong> — {p.rationale}
-                </span>
+                <div className="work-items__title">
+                  {p.from_chat && <span className="rec-tag" data-testid="from-chat">Asked in chat</span>} <strong>{p.chosen}</strong> — {p.rationale}
+                  {p.chosen_interventions && p.chosen_interventions.length > 0 && <InterventionClasses ivs={p.chosen_interventions} showSteps />}
+                </div>
                 <button className="button button--primary button--sm" onClick={() => decide.mutate({ id: p.id, verb: "approve" })} data-testid={`approve-${p.id}`}>
                   Approve
                 </button>
@@ -111,6 +119,14 @@ function Body({ s }: { s: LiveState }) {
           </ul>
         </Card>
       )}
+      <Card title={`Floor instructions (${s.views.floor_tasks?.summary.to_do ?? 0} to do)`}>
+        <div id="floor-instructions">
+          {s.views.floor_tasks ? <FloorTasksPanel view={s.views.floor_tasks} /> : <p className="muted">Not available.</p>}
+        </div>
+      </Card>
+      <Card title="Who does what">
+        <WhoDoesWhat />
+      </Card>
       <Card title={`Decision log (${s.agents.actions.length} most recent)`}>
         <AgentActionLog actions={s.agents.actions} emptyLabel="No decisions yet — the agents run every 15 simulated minutes." />
       </Card>

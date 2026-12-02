@@ -134,8 +134,9 @@ test("live staging floor plan and aisle plan show the pick floor, with click-thr
   await page.goto("/pick");
   await page.getByTestId("aisle-plan-toggle").click();
   await expect(page.getByTestId("aisle-plan")).toBeVisible();
-  await page.getByTestId("aisle-A01").click();
-  await expect(page.getByTestId("aisle-detail")).toContainText("Aisle A01");
+  // v2.1 floor layout: two facing sort zones share one aisle (A1-A2)
+  await page.getByTestId("aisle-A1-A2").click();
+  await expect(page.getByTestId("aisle-detail")).toContainText("Aisle A1-A2");
 });
 
 test("yard VSA, DSP comms and the notification centre", async ({ page, request }) => {

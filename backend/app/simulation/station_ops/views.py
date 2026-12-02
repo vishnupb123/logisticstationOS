@@ -486,16 +486,18 @@ def dispatch(twin: StationOpsTwin) -> dict:
         r = twin.routes[d.route]
         x, y = _driver_pos(twin, d)
         stops_done = 0
-        if d.departed_at is not None:
+        if r.left_at is not None:
             stops_done = min(
-                r.stops, int(r.stops * max(0.0, now - d.departed_at) / (r.duration_hours * 3600))
+                r.stops, int(r.stops * max(0.0, now - r.left_at) / (r.duration_hours * 3600))
             )
         returned = d.return_at is not None and d.return_at <= now
         state = d.state
-        if state == "on_road" and returned:
-            state = (
-                "finished" if d.swiped_at is not None and d.swiped_at <= now else "pending_swipe"
-            )
+        if state == "on_road" and r.swipe_pending:
+            # every cart scanned and the van gone, but no swipe to finish: the
+            # route is still "staged" in the system
+            state = "left_no_swipe"
+        elif state == "on_road" and returned:
+            state = "returned"
         due = r.planned_depart - twin.config.dispatch.check_in_lead_minutes * 60
         drivers.append(
             {
@@ -517,6 +519,15 @@ def dispatch(twin: StationOpsTwin) -> dict:
                 and now > twin.planned_leave(d) + 15 * 60
                 and d.leave_at is None,
                 "departed_at": clock(d.departed_at / 60) if d.departed_at else None,
+                "wave": r.wave + 1,
+                "wave_window": f"{clock(r.wave_start / 60)}–{clock(r.planned_depart / 60)}",
+                "carts_scanned": r.carts_scanned,
+                "carts": r.carts,
+                "left_yard_at": clock(r.left_at / 60) if r.left_at else None,
+                "swipe_to_finish_at": clock(r.departed_at / 60) if r.departed_at else None,
+                "swipe_pending": r.swipe_pending,
+                "swipe_reminded": r.swipe_reminded_at is not None,
+                "stf_late": r.departed_at is not None and r.departed_at > r.planned_depart + tol,
                 "stops_done": stops_done,
                 "stops_total": r.stops,
                 "failed": r.failed,
@@ -553,7 +564,7 @@ def dispatch(twin: StationOpsTwin) -> dict:
                     if (x["late_by"] or 0) > 0 and x["state"] in ("off_duty", "en_route")
                 ),
                 "no_show_suspected": sum(1 for x in ds if x["no_show_suspected"]),
-                "pending_swipe": sum(1 for x in ds if x["state"] == "pending_swipe"),
+                "pending_swipe": sum(1 for r in rs if r.swipe_pending),
                 "standby_remaining": twin.standby_remaining.get(cfg.code, 0),
                 "late_rate_plan": cfg.late_rate,
             }
@@ -741,13 +752,24 @@ def aisle_plan(twin: StationOpsTwin) -> dict:
         if a.present and a.task not in ("off_shift",) and a.location.startswith("Aisle "):
             people[a.location[6:]].append({"login": a.login, "task": a.task, "role": a.role})
     out = []
-    for x in twin.aisles:
+    twin._assign_stowers()
+    stowers_by_aisle: dict[str, list[str]] = defaultdict(list)
+    for login, aisles in twin.stow_assignment.items():
+        for x in aisles:
+            stowers_by_aisle[x].append(login)
+    for i, x in enumerate(twin.aisles):
         rs = by_aisle.get(x, [])
         out.append(
             {
                 "aisle": x,
                 "cluster": x[0],
-                "index": int(x[1:]),
+                "index": i + 1,
+                "zones": x.split("-"),
+                "side": twin.aisle_side.get(x),
+                "active": x in twin.aisle_capacity,
+                "hamper": twin.stow_q.aisle_len(x),
+                "stowers": stowers_by_aisle.get(x, []),
+                "slots": [r.zone for r in rs],
                 "level": twin.aisle_level[x],
                 "capacity": twin.aisle_capacity.get(x, 0),
                 "routes": [
@@ -772,6 +794,11 @@ def aisle_plan(twin: StationOpsTwin) -> dict:
     return {
         "aisles": out,
         "clusters": sorted({a["cluster"] for a in out}),
+        "sides": sorted(set(twin.aisle_side.values())),
+        "aisles_per_stower": twin.aisles_per_stower(),
+        "stow_assignment": [
+            {"login": k, "aisles": v} for k, v in sorted(twin.stow_assignment.items())
+        ],
         "sweep_log": twin.sweep_log[-40:],
         "swept": len(twin.swept),
         "sweep_recovered": twin.counters["sweep_staged"],
@@ -893,7 +920,8 @@ def labor_plan(twin: StationOpsTwin, snap: dict) -> dict:
     sidelined = sum(len(r.packages) for r in twin.routes if r.sidelined)
     promised = snap["delivery"]["promised"]
     planned_rollover = round(promised * (1 - (snap["metrics"]["dea_ceiling"]["value"] or 1)))
-    induct_window_h = (twin.cutoff / 60 - c.induct.start_minute) / 60
+    induct_end = twin.induct_end / 60
+    induct_window_h = (induct_end - c.induct.start_minute) / 60
     needed = {
         "Induct": total / c.induct.rate_pph_per_line,
         "Stow": total / c.stow.rate_pph_per_stower,
@@ -908,31 +936,38 @@ def labor_plan(twin: StationOpsTwin, snap: dict) -> dict:
     groups = Counter(a.home_role for a in twin.assocs if not a.vet)
     present = Counter(a.home_role for a in twin.assocs if not a.vet and a.present)
     pick_h = 2.5
+    drain_h = c.stow.drain_minutes / 60
     hours = {
         "induct": induct_window_h,
-        "stow": induct_window_h,
+        "nc_induct": induct_window_h,
+        "stow": induct_window_h + drain_h,
+        "nc_stow": induct_window_h + drain_h,
         "problem_solve": induct_window_h + pick_h,
         "high_value": induct_window_h + pick_h,
         "pick": pick_h,
     }
     windows = {
-        "induct": (c.induct.start_minute, twin.cutoff / 60),
-        "stow": (c.induct.start_minute, twin.cutoff / 60),
+        "induct": (c.induct.start_minute, induct_end),
+        "nc_induct": (c.induct.start_minute, induct_end),
+        "stow": (c.induct.start_minute, induct_end + c.stow.drain_minutes),
+        "nc_stow": (c.induct.start_minute, induct_end + c.stow.drain_minutes),
         "problem_solve": (c.induct.start_minute, twin.cutoff / 60 + 150),
         "high_value": (c.induct.start_minute, twin.cutoff / 60 + 150),
         "pick": (twin.cutoff / 60 - 15, twin.cutoff / 60 + 150),
     }
     rows = []
     for role, n in groups.items():
-        lo, hi = windows[role]
+        lo, hi = windows.get(role, windows["stow"])
         rows.append(
             {
                 "time": f"{clock(lo)} - {clock(hi)}",
-                "work_group": role.replace("_", " ").title(),
+                "work_group": {"nc_induct": "NC Induct", "nc_stow": "NC Sort & Stow"}.get(
+                    role, role.replace("_", " ").title()
+                ),
                 "attendance": _ratio(present[role], n),
                 "expected_headcount": n,
                 "present": present[role],
-                "expected_show_hours": round(present[role] * hours[role], 1),
+                "expected_show_hours": round(present[role] * hours.get(role, induct_window_h), 1),
             }
         )
     show = sum(r["expected_show_hours"] for r in rows) + sum(
@@ -1038,13 +1073,14 @@ def work_items(twin: StationOpsTwin, snap: dict, disp: dict) -> list[dict]:
                     "action": {"kind": "notify_drivers", "target": d["route_id"]},
                 }
             )
-    pending_swipe = sum(1 for d in disp["drivers"] if d["state"] == "pending_swipe")
+    pending_swipe = sum(1 for d in disp["drivers"] if d["state"] == "left_no_swipe")
     if pending_swipe:
         items.append(
             {
                 "area": "Dispatch",
-                "priority": "normal",
-                "title": f"{pending_swipe} returned driver(s) haven't swiped to finish",
+                "priority": "high",
+                "title": f"{pending_swipe} van(s) left with every cart scanned but no swipe to "
+                "finish — still staged; late after the wave ends",
                 "action": {"kind": "notify_swipe_finish"},
             }
         )
@@ -1100,7 +1136,9 @@ def sort_paths(twin: StationOpsTwin) -> list[dict]:
         {
             "partition": twin.config.cycle.name,
             "cycle": twin.config.cycle.name,
-            "grid": f"{cl[0]}01–{cl[-1]}{twin.config.sort.aisles_per_cluster:02d}",
+            "grid": ", ".join(
+                f"{c}1–{c}{twin.config.sort.zones_per_cluster.get(c, 0)}" for c in cl
+            ),
             "overlaps": ["HIGH_VALUE", "SIDELINE"],
         },
         {

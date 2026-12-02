@@ -22,10 +22,13 @@ FERRY_ORIGINS = ("PORT-X1", "PORT-X2")
 #: Synthetic ferry crossings: origin port -> sailing departure minutes
 #: (relative to OFD-date midnight; negative = previous evening).
 FERRY_SAILINGS = {
-    "PORT-X1": (-150, 30, 150),
-    "PORT-X2": (-60, 90),
+    "PORT-X1": (-170, 10, 130),
+    "PORT-X2": (-210, -60),
 }
 FERRY_CROSSING_MINUTES = 200
+#: Disembark + drive from the arrival port to the station (proposed, from the
+#: map distance at ~75 km/h). Sailings are set so arrivals are unchanged.
+PORT_ROAD_MINUTES = {"PORT-X1": 45, "PORT-X2": 175}
 
 
 def generate_linehaul_plan(
@@ -42,7 +45,9 @@ def generate_linehaul_plan(
             LinehaulPlan(
                 trip_id=f"LH-{rng_hex(rng, 3)}",
                 origin=origin,
-                planned_arrival_minute=sailing_minute + FERRY_CROSSING_MINUTES + 25,
+                planned_arrival_minute=sailing_minute
+                + FERRY_CROSSING_MINUTES
+                + PORT_ROAD_MINUTES[origin],
                 volume=per_ferry + rng.randint(-40, 40),
                 via_ferry=True,
                 ferry_sailing=f"SAIL-{origin[-2:]}-{(sailing_minute % 1440) // 60:02d}"
@@ -74,6 +79,8 @@ def generate_linehaul_plan(
 CROSSDOCKS = ("XDOCK-C1", "XDOCK-C2")
 PORT_PAIRS = {"PORT-X1": ("PORT-X1", "PORT-Y1"), "PORT-X2": ("PORT-X2", "PORT-Y2")}
 TRIP_CROSSING_ROAD_MINUTES = 90
+#: Live-load dwell at a cross-dock stop (site profile shape, proposed).
+CROSSDOCK_DWELL_MINUTES = 40
 
 
 def _add_trip_detail(trips: list[LinehaulPlan], rng: random.Random) -> None:
@@ -83,15 +90,9 @@ def _add_trip_detail(trips: list[LinehaulPlan], rng: random.Random) -> None:
         arrive = t.planned_arrival_minute
         if t.via_ferry:
             dep_port, arr_port = PORT_PAIRS[t.origin]
-            sail = arrive - 25 - FERRY_CROSSING_MINUTES
+            sail = arrive - PORT_ROAD_MINUTES[t.origin] - FERRY_CROSSING_MINUTES
+            # the trip starts at its origin port (the truckfile's origin)
             t.legs = [
-                {
-                    "from": f"HUB-{t.origin[-2:]}",
-                    "to": dep_port,
-                    "mode": "road",
-                    "planned_depart": sail - TRIP_CROSSING_ROAD_MINUTES - 30,
-                    "planned_arrive": sail - 30,
-                },
                 {
                     "from": dep_port,
                     "to": arr_port,
@@ -113,14 +114,18 @@ def _add_trip_detail(trips: list[LinehaulPlan], rng: random.Random) -> None:
                 [t.origin] + ([rng.choice(CROSSDOCKS)] if rng.random() < 0.5 else []) + ["STATION"]
             )
             span = rng.randint(150, 330)
-            step = span / (len(hops) - 1)
+            # a cross-dock stop is a live load: the trailer dwells at the dock
+            dwell = CROSSDOCK_DWELL_MINUTES * (len(hops) - 2)
+            step = (span - dwell) / (len(hops) - 1)
             t.legs = [
                 {
                     "from": a,
                     "to": b,
                     "mode": "road",
-                    "planned_depart": round(arrive - span + k * step),
-                    "planned_arrive": round(arrive - span + (k + 1) * step),
+                    "planned_depart": round(arrive - span + k * (step + CROSSDOCK_DWELL_MINUTES)),
+                    "planned_arrive": round(
+                        arrive - span + k * (step + CROSSDOCK_DWELL_MINUTES) + step
+                    ),
                 }
                 for k, (a, b) in enumerate(zip(hops, hops[1:], strict=False))
             ]

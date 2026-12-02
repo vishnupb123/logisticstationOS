@@ -81,3 +81,15 @@
 .dt .act {
   flex-wrap: nowrap;
 }
+
+.dt tr.is-clickable {
+  cursor: pointer;
+}
+
+.dt tr.is-clickable:hover td {
+  background: color-mix(in srgb, var(--series-1) 5%, transparent);
+}
+
+.dt tr.is-selected td {
+  background: color-mix(in srgb, var(--series-1) 10%, transparent);
+}

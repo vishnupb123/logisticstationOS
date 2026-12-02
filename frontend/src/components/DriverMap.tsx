@@ -18,8 +18,8 @@ const STATE_COLOR: Record<string, string> = {
   grounded: "var(--series-8)",
   loading: "var(--series-7)",
   on_road: "var(--series-3)",
-  pending_swipe: "var(--series-4)",
-  finished: "var(--series-6)",
+  left_no_swipe: "var(--series-4)",
+  returned: "var(--series-6)",
 };
 const STATE_LABEL: Record<string, string> = {
   off_duty: "Not yet left",
@@ -27,8 +27,8 @@ const STATE_LABEL: Record<string, string> = {
   checked_in: "At station / VSA / loading",
   grounded: "Van grounded",
   on_road: "On route",
-  pending_swipe: "Returned, not swiped",
-  finished: "Finished",
+  left_no_swipe: "Left — no swipe to finish",
+  returned: "Returned",
 };
 const SECTOR_RECT: Record<string, [number, number, number, number]> = {
   N: [-26, -26, 52, 18],
@@ -133,7 +133,7 @@ export function DriverMap({
         </text>
         {drivers.map((d) => {
           const late = (d.late_by ?? 0) > 0 && (d.state === "off_duty" || d.state === "en_route");
-          const flagged = late || d.no_show_suspected || d.state === "grounded";
+          const flagged = late || d.no_show_suspected || d.state === "grounded" || d.state === "left_no_swipe";
           const r = (selected === d.driver_id ? 0.95 : 0.55) / Math.sqrt(zoom);
           return (
             <g key={d.driver_id} onClick={() => onSelect?.(d)} className="dmap__driver">
@@ -147,7 +147,7 @@ export function DriverMap({
                 <title>
                   {`${d.driver_id} · ${d.dsp} · ${d.route_id} · ${STATE_LABEL[d.state] ?? d.state.replace(/_/g, " ")}`}
                   {d.late_by ? ` · ${d.late_by.toFixed(0)} min late` : ""}
-                  {d.state === "on_road" ? ` · stop ${d.stops_done}/${d.stops_total}` : ""}
+                  {d.state === "on_road" || d.state === "left_no_swipe" ? ` · stop ${d.stops_done}/${d.stops_total}` : ""}
                   {d.vsa_defect ? ` · VSA: ${d.vsa_defect}` : ""}
                 </title>
               </circle>
@@ -164,7 +164,7 @@ export function DriverMap({
         ))}
         <span>
           <i className="dmap__legend-late" />
-          Late / no-show / grounded
+          Late / no-show / grounded / no swipe
         </span>
         <span>
           <i className="dmap__legend-incident" />

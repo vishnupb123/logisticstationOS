@@ -4,6 +4,7 @@
 // metrics.py and app/runtime/session.py. Synthetic data only.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
+import type { FloorTasksView } from "./v23";
 
 const SID = "default";
 
@@ -75,7 +76,7 @@ export interface LinehaulV2 {
   tractor: string | null;
   trailer: string | null;
   legs: TripLeg[];
-  issues: { kind: string; text: string }[];
+  issues: { kind: string; detail?: string; text?: string; revisions?: number }[];
   watched: boolean;
   group: Record<Exclude<GroupByKey, "none">, Record<string, number>>;
   containers: ContainerRow[];
@@ -102,24 +103,70 @@ export interface InductOverall {
   stowed: number;
   sidelined: number;
 }
+export interface FastStartLine {
+  line: string;
+  first_scan: string | null;
+  minutes_after_start: number | null;
+  status: "met" | "missed" | "pending" | string;
+}
 export interface InductArea {
   line: string;
-  type: "Automated" | "Manual";
+  /** Line number the backend levers address (NC1 = 99). */
+  line_index?: number;
+  type: "Automated" | "Manual" | "NC (flexi belt)";
   status: "Running" | "Down" | "Unstaffed";
   down_reason: string | null;
   inductor: string | null;
   target_pph: number;
+  benchmark_pph: number;
+  actual_pph: number;
+  /** actual / benchmark as a ratio (1 = 100%). */
+  pct_of_benchmark: number | null;
   pph_last_hour: number;
   inducted: number;
   lost_hours: number;
   stops: number;
+  downtime_dpmo: number;
+  paused_minutes: number;
+  fast_start: FastStartLine;
   no_read: number;
   multi_read: number;
   misapplied_label: number;
 }
+export type PackageSize = "EXTRA_SMALL" | "SMALL" | "MEDIUM" | "LARGE" | "HEAVY_BULKY_NON_CON";
+export interface FlowAction {
+  minute: number;
+  clock: string;
+  action: "smalls_first" | "regular_mix" | "slow_loaders" | "normal_pace" | "pause_belt" | string;
+  detail: string;
+  wip: number;
+}
+/** Induct ↔ stow flow balance (owner-described levers). */
+export interface FlowBalance {
+  induct_fph: number;
+  stow_fph: number;
+  stow_wip: number;
+  /** Stow WIP band [lower, upper] in minutes. */
+  band: [number, number];
+  mix: "regular" | "smalls";
+  /** Loader pace multiplier (1 = normal, <1 = slowed). */
+  pace: number;
+  queue_by_size: Partial<Record<PackageSize, number>>;
+  smalls_waiting: number;
+  actions: FlowAction[];
+}
+export interface InductFastStart {
+  window_minutes: number;
+  met: number;
+  lines: number;
+  value: number | null;
+  by_line: FastStartLine[];
+}
 export interface InductV2 {
   overall: Record<"CYCLE_1" | "High_Value" | "Unplanned", InductOverall>;
   areas: InductArea[];
+  flow: FlowBalance;
+  fast_start: InductFastStart;
   containers: { linehaul: string; containers: ContainerRow[] }[];
   noncon_queue: number;
   noncon_total: number;
@@ -156,9 +203,27 @@ export interface Finger {
   pct_station_volume: number;
   avg_pph: number;
 }
+/** One aisle: two facing sort zones sharing one hamper. */
+export interface StowAisle {
+  aisle: string;
+  zones: string[];
+  /** Floor side, e.g. "A1–A26", "B1–B34", "B35–B68". */
+  side: string;
+  /** Packages currently in the aisle's hamper. */
+  hamper: number;
+  stowers: string[];
+  routes: number;
+}
 export interface StowV2 {
   clusters: StowCluster[];
   fingers: Finger[];
+  aisles: StowAisle[];
+  aisles_per_stower: number | null;
+  aisle_rule: { min: number; max: number };
+  stow_assignment: { login: string; aisles: string[] }[];
+  help_stows: number;
+  /** Non-conveyables: sorted by zone range into the NC cage, then stowed by hand. */
+  nc: { cage: number; by_zone_range: Record<string, number>; inducted: number; stowers: string[] };
 }
 
 // --- package status tree -------------------------------------------------------------
@@ -205,6 +270,11 @@ export interface PackageListItem {
   container: string | null;
   planned: boolean;
   location: string | null;
+  size?: PackageSize | string | null;
+  cluster?: string | null;
+  /** Sort zone slot, e.g. "B19-3C". */
+  sort_zone?: string | null;
+  minutes_in_state?: number | null;
 }
 
 // --- plan vs actual ------------------------------------------------------------------
@@ -389,6 +459,9 @@ export interface CycleRow {
 }
 export interface CyclesView {
   banner: string | null;
+  phase: "induct" | "sequencing" | "pick_stage";
+  induct_end: string;
+  sequencing: { requested_at: string | null; done_at: string | null; minutes: number; in_progress: boolean };
   cycles: CycleRow[];
   pick_started: boolean;
   pick_start: string;
@@ -410,7 +483,15 @@ export interface SettingsView {
   };
   editable: string[];
   provenance: Record<string, string>;
-  site_profile: Record<string, unknown>;
+  ops_clock: { activity: string; scheduled: string; current: string }[];
+  breaks: { break: string; category: "Paid" | "Unpaid"; start: string; end: string; minutes: number }[];
+  wip_settings: { metric: string; current: number }[];
+  indirect_hc: { process: string; rule: string }[];
+  site_profile: Record<string, unknown> & {
+    induct_end?: string;
+    sequencing_minutes?: number;
+    wave_minutes?: number;
+  };
 }
 export interface WorkItem {
   id: string;
@@ -467,6 +548,8 @@ export interface ViewsV2 {
   work_items_v2: WorkItemsView;
   metric_specs: Record<string, MetricSpec>;
   chapters: Chapter[];
+  /** v2.3 floor instructions (physical actions waiting / done / expired). */
+  floor_tasks?: FloorTasksView;
 }
 
 export interface ShiftReport {
@@ -486,7 +569,272 @@ export interface ShiftReport {
   simulated: true;
 }
 
+// --- trip tracking (real basemap, fictional facilities & trips from the truckfile) ------
+export interface TripPoint {
+  lat: number;
+  lon: number;
+}
+export type TripDay = "today" | "tomorrow";
+export interface TripAlert {
+  /** weather | sea_state | delay | cancelled | needed_by */
+  kind: string;
+  /** 1 advisory, 2 warning, 3 severe */
+  severity: number;
+  severity_label?: string;
+  text: string;
+  where?: string;
+  km_ahead?: number | null;
+  clock?: string | null;
+  system?: string | null;
+  observed?: boolean;
+  evidence: "observation" | "calculated" | "prediction";
+}
+/** An arrival or departure at a stop: actual once it happened, else ETA. */
+export interface TripStopTime {
+  scheduled: string | null;
+  value: string | null;
+  kind: "actual" | "eta";
+  /** Source of an actual: A automatic (geofence), M manual, Y yard gate (observed labels, inferred meaning). */
+  source: "A" | "M" | "Y" | null;
+  delta_minutes: number | null;
+  /** "on time" | "1h 14m early" | "2h 30m late" */
+  delta_text: string | null;
+}
+export interface TripNextStop {
+  seq: number;
+  code: string;
+  arrival: TripStopTime;
+}
+export interface WeatherRisk {
+  level: string;
+  severity: number;
+  road_minutes: number;
+  ferry: string | null;
+  text: string;
+  evidence: "prediction";
+  provenance: "proposed";
+}
+export interface TripSummary {
+  trip_id: string;
+  day?: TripDay;
+  origin: string;
+  status: string;
+  location: string | null;
+  position: TripPoint | null;
+  eta: string;
+  planned_arrival?: string;
+  known_delay_minutes: number;
+  via_ferry: boolean;
+  volume: number | null;
+  /** Leg paths [[lat, lon], [lat, lon]] (overview only). */
+  legs?: number[][][];
+  leg_modes?: ("road" | "ferry")[];
+  alerts?: TripAlert[];
+  next_stops?: TripNextStop[];
+  distance_km?: number;
+  duration?: string;
+  needed_by?: { clock: string; label: string; at_risk: boolean; provenance: "proposed" };
+  detached_trailer?: boolean;
+  ferry_sailing?: string | null;
+  tractor?: string | null;
+  trailer?: string | null;
+  watched?: boolean;
+  facility_sequence?: string;
+  weather_risk?: WeatherRisk | null;
+}
+export interface TripDetailLeg {
+  from: string;
+  to: string;
+  mode: "road" | "ferry";
+  planned_depart: string;
+  planned_arrive: string;
+  expected_depart: string;
+  expected_arrive: string;
+  km?: number;
+  path: number[][];
+}
+export interface TripStop {
+  seq: number;
+  code: string;
+  label?: string;
+  type: string;
+  lat: number;
+  lon: number;
+  planned: string;
+  expected?: string;
+  arrival?: TripStopTime;
+  departure?: TripStopTime;
+  /** "Live load" | "Live unload" | "Drop trailer (waits in yard)" | "Ferry check-in…" | "Disembark…" */
+  handling?: string;
+  dock?: {
+    scheduled_start: string | null;
+    scheduled_finish: string | null;
+    started: string | null;
+    finished: string | null;
+    started_delta: string | null;
+    trailer_ready: string | null;
+    door: number | null;
+    held_minutes?: number;
+  } | null;
+  tractor?: string | null;
+  trailer?: string | null;
+  load?: { packages: number; weight_kg: number; volume_m3: number };
+  weather?: {
+    at: string;
+    kind: "observed" | "forecast";
+    condition: string;
+    severity: number;
+    wind_kph: number;
+    gust_kph: number;
+    rain_mm_h: number;
+    temp_c: number;
+  };
+  state?: "completed" | "current" | "upcoming";
+}
+export interface TripTimelineEntry {
+  minute?: number;
+  clock: string;
+  event: string;
+  place: string;
+  duration_minutes: number | null;
+}
+export interface TripPlace {
+  code: string;
+  lat: number;
+  lon: number;
+  type: string;
+  label: string;
+}
+export interface TripMapInfo {
+  places: TripPlace[];
+  center: TripPoint;
+  zoom: number;
+  attribution: string;
+  tiles: string;
+}
+export interface TripDetail extends Omit<TripSummary, "legs"> {
+  origin_label?: string;
+  ferry_sailing?: string | null;
+  operator_type: "single" | "team";
+  tractor: string | null;
+  trailer: string | null;
+  containers: number | null;
+  planned_arrival?: string;
+  door: number | null;
+  unload_sequence: number | null;
+  watched: boolean;
+  legs: TripDetailLeg[];
+  stops: TripStop[];
+  timeline: TripTimelineEntry[];
+  issues: { kind: string; detail?: string; text?: string; revisions?: number }[];
+  alerts: TripAlert[];
+  weather: { risk: WeatherRisk | null; worst: (WeatherConditions & { clock: string; lat: number; lon: number }) | null; alerts: TripAlert[] };
+  details: {
+    contract_type: string;
+    contract_id: string;
+    carrier: string;
+    carrier_group: string;
+    tender_status: string;
+    operator_type: string;
+    transport_plan: string;
+    lane: string;
+    facility_sequence: string;
+    ferry_booking: string | null;
+    drivers: string[];
+    manifest_requests: number;
+    documents: string[];
+    total_cost: number | null;
+    provenance: "synthetic";
+  };
+  detached_trailer: boolean;
+  distance_km: number;
+  duration: string;
+  first_stop: string | null;
+  next_stops: TripNextStop[];
+  needed_by: { clock: string; label: string; at_risk: boolean; provenance: "proposed" };
+  map: TripMapInfo;
+  note: string;
+}
+
+// --- weather updates & forecast (synthetic model, v2.2) -------------------------------
+export interface WeatherConditions {
+  condition: string;
+  /** 0 none, 1 advisory, 2 warning, 3 severe */
+  severity: number;
+  severity_label: string;
+  temp_c: number;
+  wind_kph: number;
+  gust_kph: number;
+  rain_mm_h: number;
+  visibility_km: number;
+  wave_m: number | null;
+  system: string | null;
+  observed: boolean;
+}
+export interface WeatherSystemRow {
+  id: string;
+  kind: "rain" | "heavy_rain" | "wind" | "fog" | "gale";
+  label: string;
+  severity: number;
+  severity_label: string;
+  lat: number;
+  lon: number;
+  radius_km: number;
+  strength: number;
+  heading: string | null;
+  speed_kph: number;
+  until: string;
+  observed: boolean;
+}
+export interface PlaceForecast {
+  code: string;
+  label: string;
+  type: string;
+  lat: number;
+  lon: number;
+  now: WeatherConditions;
+  hourly: (WeatherConditions & { offset_h: number; clock: string })[];
+  worst: WeatherConditions;
+  is_port: boolean;
+}
+export interface CrossingStep {
+  offset_h: number;
+  clock: string;
+  wave_m: number | null;
+  sea_state: string | null;
+  wind_kph: number;
+  gust_kph: number;
+  condition: string;
+  sailing_risk: string;
+  risk_severity: number;
+}
+export interface CrossingForecast {
+  crossing: string;
+  from: string;
+  to: string;
+  now: CrossingStep;
+  steps: CrossingStep[];
+  worst: CrossingStep;
+  next_sailings: string[];
+  path: number[][];
+}
+export interface WeatherView {
+  now: string;
+  station: PlaceForecast;
+  places: PlaceForecast[];
+  crossings: CrossingForecast[];
+  /** Weather systems on the map now and every 3 h ahead. */
+  steps: { offset_h: number; clock: string; systems: WeatherSystemRow[] }[];
+  warnings: { where: string; severity: number; severity_label: string; text: string }[];
+  thresholds: Record<string, number | string>;
+  note: string;
+}
+
 export const runtimeV2Api = {
+  trips: (day: TripDay = "today") =>
+    api.get<{ day: TripDay; trips: TripSummary[]; map: TripMapInfo }>(`/runtime/sessions/${SID}/trips?day=${day}`),
+  trip: (id: string) => api.get<TripDetail>(`/runtime/sessions/${SID}/trips/${encodeURIComponent(id)}`),
+  weather: (hours = 12) => api.get<WeatherView>(`/runtime/sessions/${SID}/weather?hours=${hours}`),
   seek: (minute: number) => api.post<Record<string, unknown>>(`/runtime/sessions/${SID}/seek`, { minute }),
   updateSettings: (values: Partial<Record<"stow_wip_lower_min" | "stow_wip_upper_min" | "stow_wip_compliance_target" | "induct_dwell_minutes", number>>) =>
     api.patch<Record<string, unknown>>(`/runtime/sessions/${SID}/settings`, values),
@@ -515,3 +863,29 @@ export const usePackages = (params: { group: string; status?: string; column?: s
     enabled: !!params,
   });
 export const useReport = () => useQuery({ queryKey: ["shift-report"], queryFn: runtimeV2Api.report });
+
+/** Trip list for the all-trips map; same 1 s cadence as the live state. */
+export const useTrips = (day: TripDay = "today") =>
+  useQuery({
+    queryKey: ["trips", day],
+    queryFn: () => runtimeV2Api.trips(day),
+    refetchInterval: 1000,
+    refetchIntervalInBackground: false,
+  });
+/** One trip's tracking detail; same 1 s cadence as the live state. */
+export const useTrip = (id: string | undefined) =>
+  useQuery({
+    queryKey: ["trip", id],
+    queryFn: () => runtimeV2Api.trip(id as string),
+    enabled: !!id,
+    refetchInterval: 1000,
+    refetchIntervalInBackground: false,
+  });
+/** Weather updates & forecast; weather moves slowly, so a 5 s cadence. */
+export const useWeather = (hours = 12) =>
+  useQuery({
+    queryKey: ["weather", hours],
+    queryFn: () => runtimeV2Api.weather(hours),
+    refetchInterval: 5000,
+    refetchIntervalInBackground: false,
+  });

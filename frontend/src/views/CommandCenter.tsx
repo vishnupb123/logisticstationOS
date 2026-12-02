@@ -10,7 +10,8 @@ import { DataSourceBadge } from "../components/DataSourceBadge";
 import { Kpi, KpiGrid, type KpiStatus } from "../components/Kpi";
 import { PageHeader } from "../components/PageHeader";
 import { TimeSeriesChart } from "../components/charts/TimeSeriesChart";
-import { LiveGate } from "../components/live";
+import { CompletionRiskFlag, LiveGate } from "../components/live";
+import { FloorTasksPanel } from "../components/WhoDoesWhat";
 import { DataUpdated, MetricInfo } from "../components/MetricDrawer";
 import { clockOf } from "../api/stationOps";
 import "./CommandCenter.css";
@@ -139,7 +140,7 @@ function Body({ s }: { s: LiveState }) {
         <div className="perf-grid" data-testid="perf-summary">
           <div className="perf-card" data-testid="perf-induct-fph">
             <div className="perf-card__label">
-              Induct FPH <MetricInfo metricKey="induct_fph" />
+              Induct FPH <MetricInfo metricKey="induct_fph" /> <CompletionRiskFlag inputs={m.induct_fph?.inputs} />
             </div>
             <div className="perf-card__split">
               <div>
@@ -220,6 +221,15 @@ function Body({ s }: { s: LiveState }) {
         </KpiGrid>
         <DataUpdated />
       </Card>
+
+      {s.views.floor_tasks && (
+        <Card
+          title={`Floor instructions (${s.views.floor_tasks.summary.to_do} to do)`}
+          actions={<Link to="/agent#floor-instructions" className="button button--sm" data-testid="cc-floor-all">All floor instructions →</Link>}
+        >
+          <FloorTasksPanel view={s.views.floor_tasks} compact limit={3} />
+        </Card>
+      )}
 
       <div className="grid-2">
         <Card title="Sortation flow (packages per 15 min)">

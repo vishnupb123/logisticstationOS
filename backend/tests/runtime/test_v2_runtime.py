@@ -93,6 +93,9 @@ def test_full_finger_reflex_rebalances():
     tw.run_until(270)
     loop = StationOpsAgentLoop("autopilot", futures=1)
     loop.step(tw, build_snapshot(tw, 0))
+    # v2.3: a physical action — issued to the floor, applied once the floor team did it
+    assert any(t["kind"] == "rebalance_finger" for t in tw.floor_tasks.items)
+    tw.run_until(tw.now_minute + 10)
     assert any(a["kind"] == "rebalance_finger" for a in tw.applied)
 
 

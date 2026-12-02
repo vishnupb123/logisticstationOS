@@ -23,6 +23,16 @@ A second, ordered study (gitignored `V2/`: 38 screenshots plus the owner's defin
   - rotation uses trained and disallowed paths.
 - **Exceptions:** work items (category, owner, expiry, carry-over) unify notifications, close-out tasks and agent recommendations.
 
+## v2.1 (2026-11-18): what the owner described
+
+- **Departure is the swipe to finish.** The driver scans every cart, then swipes to finish. If they forget, the van leaves but the route stays *staged*; a swipe after the wave ends is late (OTD). Agents remind drivers as soon as an unswiped van is seen (`pending_swipe`).
+- **Induct end → sequencing → pick & stage.** Induct closes at induct end (09:30). Sequencing assigns every package a driver and route code; pick & stage starts at 10:00.
+- **Breaks** run 05:30–06:00 (unpaid) and 08:30–09:00 (paid). **Induct fast start** gives each belt 7 min to induct its first package.
+- **Flow balance.** Induct behind stow → loaders load more smalls until WIP is back in band. Stow behind induct → loaders slow down, or a belt is stopped as the last resort (it hurts downstream).
+- **Non-conveyables** go through the NC flexi belt and the NC cage (by cluster/zone range: A1–A26, B1–B34, B35–B68), then manual stow.
+- **Aisles.** Two facing zones share an aisle and its hamper; one stower covers 2–3 aisles.
+- **Trip tracking** ("View" on a linehaul) shows status, stops, timeline and position on a synthetic map, from the announced ETA.
+
 ## Process flow
 
 ```

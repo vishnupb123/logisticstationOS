@@ -108,7 +108,10 @@ def test_extend_cutoff_is_capped_and_trades_off_staging():
     cfg_ivs = [Intervention(kind="extend_cutoff", amount=500, at_minute=300)]
     snap = _day("ferry_disruption", ivs=cfg_ivs)
     assert snap.cycle["cutoff_extension_minutes"] == MAX_CUTOFF_EXTENSION_MINUTES
-    assert snap.metrics["dea"].value > _day("ferry_disruption").metrics["dea"].value
+    # a long extension delays sequencing and pick & stage — it squeezes the pick
+    # window before the waves (the trade-off agents must weigh)
+    base = _day("ferry_disruption")
+    assert snap.metrics["timely_staged"].value < base.metrics["timely_staged"].value
 
 
 def test_lever_after_pick_start_is_an_honest_no_op():
@@ -186,7 +189,10 @@ def test_full_day_runs_through_on_road_to_completion_with_rts_and_swipes():
     assert snap.phase == "complete"
     views = build_views(tw, snap.model_dump(mode="json"))
     assert views["rts"]["totals"]["at_station"] >= 0
-    assert Counter(d["state"] for d in views["dispatch"]["drivers"])["finished"] > 0
+    states = Counter(d["state"] for d in views["dispatch"]["drivers"])
+    assert states["returned"] > 0
+    # every route that left swiped to finish by the end of the day (chased if forgotten)
+    assert all(r.departed_at is not None for r in tw.routes if r.left_at is not None)
 
 
 def test_views_cover_every_page_and_search_finds_a_package():

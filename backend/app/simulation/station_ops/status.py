@@ -30,7 +30,15 @@ FORWARD_TREE: list[tuple[str, list[str]]] = [
             "Pick problem solve",
         ],
     ),
-    ("On Road", ["In transit (station → customer)", "Delivery failed", "Delivered"]),
+    (
+        "On Road",
+        [
+            "In transit (station → customer)",
+            "Delivery failed",
+            "Delivered",
+            "In another route's bag (returned by driver)",
+        ],
+    ),
     (
         "Held",
         [
@@ -105,6 +113,8 @@ def classify(p, now_s: float) -> tuple[str, str]:  # noqa: C901
         return ("Held", "Left in aisle")
     if s == "cluster_transfer":
         return ("Held", "Cluster transfer")
+    if s == "wrong_route":
+        return ("On Road", "In another route's bag (returned by driver)")
     return ("Held", "Rolled over")
 
 
@@ -152,6 +162,26 @@ def tree(twin: StationOpsTwin, *, by: str = "cycle") -> dict:
     return {"by": by, "columns": cols, "groups": groups, "total": len(twin.pkgs)}
 
 
+def _minutes_in_state(twin: StationOpsTwin, p) -> int | None:
+    """Minutes since the package's last scan event (as on the package summary)."""
+    last = max(
+        (
+            t
+            for t in (
+                p.arrived_at,
+                p.inducted_at,
+                p.stowed_at,
+                p.picked_at,
+                p.staged_at,
+                p.departed_at,
+            )
+            if t is not None
+        ),
+        default=None,
+    )
+    return None if last is None else int(max(0.0, twin.env.now - last) // 60)
+
+
 def package_list(
     twin: StationOpsTwin,
     group: str,
@@ -180,6 +210,10 @@ def package_list(
                 "container": twin.containers[p.container]["id"] if p.container >= 0 else None,
                 "planned": p.planned,
                 "location": p.location,
+                "size": p.size,
+                "cluster": twin.routes[p.route].cluster,
+                "sort_zone": twin.routes[p.route].zone,
+                "minutes_in_state": _minutes_in_state(twin, p),
             }
         )
         if len(out) >= limit:

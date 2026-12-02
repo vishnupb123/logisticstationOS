@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     env: str = "development"
     debug: bool = True
     log_level: str = "INFO"
+    # Hosted demo only (docs/DEPLOY.md): the built frontend directory. Unset
+    # locally — Vite serves the frontend and the API keeps its plain paths.
+    static_dir: str | None = None
+    # Console span output per request (app/core/tracing.py); off on a host.
+    console_tracing: bool = True
 
     postgres_host: str = "localhost"
     postgres_port: int = 5432

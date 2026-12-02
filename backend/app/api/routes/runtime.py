@@ -8,10 +8,10 @@ database. Every action is bounded by the policy engine's lever limits.
 """
 
 from datetime import date
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Path, Query, Response
+from pydantic import BaseModel, Field, StringConstraints
 
 from app.agents.station_ops.mitigations import LEVER_LIMITS
 from app.core.config import get_settings
@@ -20,6 +20,8 @@ from app.db.postgres import SessionLocal
 from app.inbound import service as inbound
 from app.runtime.chat import StationAssistant
 from app.runtime.session import StationSession, manager
+from app.simulation.station_ops import action_policy
+from app.simulation.station_ops import calculators as calc
 from app.simulation.station_ops.model import Intervention
 from app.simulation.station_ops.plan import build_preset
 from app.simulation.station_ops.views import city_map, driver_path
@@ -270,6 +272,175 @@ def packages(
     return _session(session_id).packages(group, status, column, by)
 
 
+@router.get("/sessions/{session_id}/trips")
+def trips(session_id: str, day: Literal["today", "tomorrow", "all"] = "today") -> dict:
+    return _session(session_id).trips(day)
+
+
+@router.get("/sessions/{session_id}/weather")
+def weather(session_id: str, hours: int = Query(12, ge=3, le=24)) -> dict:
+    return _session(session_id).weather(hours)
+
+
+@router.get("/sessions/{session_id}/trips/{trip_id}")
+def trip(session_id: str, trip_id: str) -> dict:
+    t = _session(session_id).trip(trip_id)
+    if t is None:
+        raise HTTPException(status_code=404, detail=f"no trip {trip_id}")
+    return t
+
+
 @router.get("/sessions/{session_id}/report")
 def report(session_id: str) -> dict:
     return _session(session_id).report()
+
+
+# --- v2.3: who does what, floor instructions, people, calculators, shift plan ---------------
+
+
+@router.get("/action-policy")
+def get_action_policy() -> list[dict]:
+    """Every action's class: auto (no approval), system (approval) or floor
+    (approval + done on the floor before the record changes)."""
+    return action_policy.table()
+
+
+@router.post("/sessions/{session_id}/floor-tasks/{task_id}/done")
+def floor_done(session_id: str, task_id: str = Path(..., pattern=r"^FL-\d{1,5}$")) -> dict:
+    try:
+        return _session(session_id).floor_done(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/associates")
+def associates(session_id: str) -> dict:
+    return _session(session_id).associates()
+
+
+@router.get("/sessions/{session_id}/associates/{login}")
+def associate(session_id: str, login: str = Path(..., pattern=r"^[a-z0-9]{3,20}$")) -> dict:
+    out = _session(session_id).associate(login)
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"no associate {login}")
+    return out
+
+
+@router.get("/sessions/{session_id}/calculators")
+def calculator_defaults(session_id: str) -> dict:
+    return _session(session_id).calculator_defaults()
+
+
+@router.post("/calculators/tph")
+def tph_calculator(req: calc.TphIn) -> dict:
+    return calc.tph_calc(req)
+
+
+@router.post("/calculators/pick-headcount")
+def pick_hc_calculator(req: calc.PickHcIn) -> dict:
+    return calc.pick_hc_calc(req)
+
+
+@router.post("/calculators/pick-progress")
+def pick_progress_calculator(req: calc.ProgressIn) -> dict:
+    return calc.progress_calc(req)
+
+
+@router.get("/sessions/{session_id}/shift-plan")
+def shift_plan(session_id: str) -> dict:
+    return _session(session_id).shift_plan()
+
+
+@router.post("/sessions/{session_id}/shift-plan/approve")
+def approve_shift_plan(session_id: str) -> dict:
+    rec = _session(session_id).approve_plan("manager")
+    if rec["effect"].startswith("no-op"):
+        raise HTTPException(status_code=409, detail=rec["effect"])
+    return rec
+
+
+@router.get("/sessions/{session_id}/shift-plan.pdf")
+def shift_plan_pdf(session_id: str) -> Response:
+    s = _session(session_id)
+    try:
+        pdf = s.shift_plan_pdf()
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    with s.lock:
+        name = f"shift-plan-{s.twin.closeout.tomorrow.isoformat()}.pdf"
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+# --- v2.4: PM shift, missing parcels, next-shift pack, shift report PDF --------------------
+
+
+def _pdf(content: bytes, name: str) -> Response:
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@router.get("/sessions/{session_id}/pm-shift")
+def pm_shift(session_id: str) -> dict:
+    """The PM associate, leaders on site, yard trucks with their two-phase GTDR."""
+    return _session(session_id).pm_shift()
+
+
+@router.get("/sessions/{session_id}/missing-parcels")
+def missing_parcels(session_id: str) -> dict:
+    """Stow-buffered dwell, missing parcels and the ranked bags to search."""
+    return _session(session_id).missing_parcels()
+
+
+class SearchBagsReq(BaseModel):
+    bags: list[Annotated[str, StringConstraints(pattern=r"^[A-Z0-9/-]{1,16}$")]] = Field(
+        default_factory=list, max_length=12
+    )
+
+
+@router.post("/sessions/{session_id}/missing-parcels/{missing_id}/search")
+def search_missing(
+    session_id: str,
+    req: SearchBagsReq,
+    missing_id: str = Path(..., pattern=r"^MP-\d{1,5}$"),
+) -> dict:
+    """Issue a floor instruction: search these bags (default: the most likely)."""
+    try:
+        return _session(session_id).search_missing(missing_id, req.bags)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="no such missing parcel") from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/next-shift")
+def next_shift(session_id: str) -> dict:
+    """Everything about the next shift (built when the final truckfile is published)."""
+    return _session(session_id).next_shift()
+
+
+@router.get("/sessions/{session_id}/next-shift.pdf")
+def next_shift_pdf(session_id: str) -> Response:
+    s = _session(session_id)
+    try:
+        pdf = s.next_shift_pdf()
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    with s.lock:
+        name = f"next-shift-{s.twin.closeout.tomorrow.isoformat()}.pdf"
+    return _pdf(pdf, name)
+
+
+@router.get("/sessions/{session_id}/report.pdf")
+def report_pdf(session_id: str) -> Response:
+    s = _session(session_id)
+    pdf = s.report_pdf()
+    return _pdf(pdf, f"shift-report-{s.config.ofd_date.isoformat()}.pdf")

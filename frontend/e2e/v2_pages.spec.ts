@@ -81,7 +81,8 @@ test("stow: the fingers table renders and rebalances", async ({ page, request })
   await expect(fingers).toContainText("FINGER-A");
   await expect(page.getByTestId("stow-clusters")).toContainText("Minutes of work");
   await page.getByTestId("rebalance-FINGER-A").click();
-  await expect(fingers.getByRole("status")).toContainText(/rebalanced|no-op/);
+  // v2.3: rebalancing a finger is physical — the button issues a floor instruction
+  await expect(fingers.getByRole("status")).toContainText(/floor instruction|rebalanced|no-op/);
 });
 
 test("plan vs. actual: the interval toggle regroups the grid", async ({ page, request }) => {

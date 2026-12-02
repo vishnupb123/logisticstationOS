@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.core.config import get_settings
 from app.db import duckdb as duckdb_db
 from app.db import postgres as postgres_db
 
@@ -20,8 +21,17 @@ def readiness() -> dict:
     (not the HTTP status) carries the per-dependency detail. Orchestration
     tooling that wants a hard pass/fail signal should inspect the body.
     """
-    postgres_ok = postgres_db.check_connection()
     duckdb_ok = duckdb_db.check_connection()
+    if get_settings().env == "demo":
+        # Hosted demo (docs/DEPLOY.md) runs without Postgres by design.
+        return {
+            "status": "ok" if duckdb_ok else "degraded",
+            "dependencies": {
+                "postgres": "not_used",
+                "duckdb": "ok" if duckdb_ok else "unreachable",
+            },
+        }
+    postgres_ok = postgres_db.check_connection()
     return {
         "status": "ok" if (postgres_ok and duckdb_ok) else "degraded",
         "dependencies": {

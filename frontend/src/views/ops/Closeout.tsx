@@ -4,7 +4,7 @@
 // scrubs — and plan tomorrow: OFD volume, SPR, TPH, needed vs expected
 // headcount, VET/VTO offers that associates choose to accept, aisle volume
 // division and task assignment with job rotation. Everything is simulated.
-import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import type { Closeout as CloseoutT, CloseoutTask, Gtdr, LiveState } from "../../api/runtime";
 import { pctv, runtimeApi, useStation } from "../../api/runtime";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -13,6 +13,8 @@ import { type Column, DataTable } from "../../components/DataTable";
 import { DataSourceBadge } from "../../components/DataSourceBadge";
 import { PageHeader } from "../../components/PageHeader";
 import { ActButton, LiveGate, Pill, Stat, StatRow, Tabs } from "../../components/live";
+import { ActionClassChip } from "../../components/WhoDoesWhat";
+import { SHIFT_PLAN_PDF_URL, type ShiftPlanView, errText, useApprovePlan, useShiftPlan } from "../../api/v23";
 import "./Closeout.css";
 
 const TABS = [
@@ -27,7 +29,13 @@ type Tab = (typeof TABS)[number]["key"];
 const SHORT: Record<string, string> = { induct: "IND", stow: "STW", pick: "PCK", problem_solve: "PS", high_value: "HV" };
 
 export function Closeout() {
-  const [tab, setTab] = useState<Tab>("overview");
+  const [params, setParams] = useSearchParams();
+  const fromUrl = params.get("tab");
+  const tab: Tab = TABS.some((t) => t.key === fromUrl) ? (fromUrl as Tab) : "overview";
+  const setTab = (t: Tab) => setParams((p) => {
+    p.set("tab", t);
+    return p;
+  }, { replace: true });
   return (
     <div>
       <PageHeader eyebrow="After dispatch" title="Close-out & Tomorrow" badges={<DataSourceBadge kind="simulated" />}>
@@ -39,7 +47,9 @@ export function Closeout() {
         {(s) => (
           <div className="stack">
             <Tabs tabs={TABS} value={tab} onChange={(t) => setTab(t as Tab)} />
-            {!s.views.closeout.started ? (
+            {tab === "plan" ? (
+              <TomorrowPlan c={s.views.closeout} />
+            ) : !s.views.closeout.started ? (
               <NotStarted s={s} />
             ) : tab === "overview" ? (
               <Overview c={s.views.closeout} />
@@ -49,8 +59,6 @@ export function Closeout() {
               <GtdrTab c={s.views.closeout} />
             ) : tab === "labor" ? (
               <LaborTab c={s.views.closeout} />
-            ) : tab === "plan" ? (
-              <PlanTab c={s.views.closeout} />
             ) : (
               <ScrubTab s={s} />
             )}
@@ -348,9 +356,148 @@ function LaborTab({ c }: { c: CloseoutT }) {
   );
 }
 
+function TomorrowPlan({ c }: { c: CloseoutT }) {
+  const q = useShiftPlan();
+  if (q.isLoading) return <p className="muted">Loading tomorrow's plan…</p>;
+  if (q.error) return <p className="muted">Shift plan unavailable: {errText(q.error)}</p>;
+  const v = q.data!;
+  return (
+    <div className="stack" data-testid="tomorrow-plan-tab">
+      <PlanHeader v={v} />
+      {v.plan && <PlanOptions v={v} />}
+      {v.plan && c.plan && <PlanTab c={c} />}
+      <TruckfileRefreshLog v={v} />
+    </div>
+  );
+}
+
+function PlanHeader({ v }: { v: ShiftPlanView }) {
+  const approve = useApprovePlan();
+  const p = v.plan;
+  if (!p) {
+    return (
+      <Card title={`Tomorrow's plan — ${v.tomorrow}`}>
+        <p className="muted" data-testid="plan-not-drafted">
+          The plan is drafted in the evening close-out (~18:00). Until then the agents keep tomorrow's truckfile fresh
+          every hour (see the refresh log below).
+        </p>
+      </Card>
+    );
+  }
+  const approved = p.status === "approved";
+  return (
+    <Card
+      title={
+        <span className="co-plan-title">
+          Tomorrow's plan — {v.tomorrow} · v{p.version}{" "}
+          <span className={`pill pill--${approved ? "good" : "warn"} co-plan-badge`} data-testid="plan-status">
+            <span aria-hidden>{approved ? "✓" : "✎"}</span> {approved ? "Approved" : "Draft"}
+          </span>
+        </span>
+      }
+      actions={
+        <span className="act">
+          {!approved && (
+            <button className="button button--primary button--sm" disabled={approve.isPending} onClick={() => approve.mutate()} data-testid="plan-approve">
+              {approve.isPending ? "…" : "Approve plan"}
+            </button>
+          )}
+          <a className="button button--sm" href={SHIFT_PLAN_PDF_URL} download data-testid="plan-pdf">
+            Download PDF
+          </a>
+        </span>
+      }
+    >
+      <p className="muted" style={{ marginTop: 0 }}>
+        {approved ? (
+          <>
+            Approved by <strong>{p.approved_by ?? "—"}</strong> at <span className="tabular">{p.approved_clock ?? "—"}</span>.
+          </>
+        ) : (
+          <>
+            <ActionClassChip cls="system" /> Drafted at <span className="tabular">{p.clock}</span> ({p.label}). A change to
+            tomorrow's plan needs a person: approving it publishes the plan.
+          </>
+        )}
+      </p>
+      {approve.error && <p className="late">{errText(approve.error)}</p>}
+      <StatRow>
+        <Stat label="OFD volume" value={p.ofd.ofd_volume.toLocaleString()} sub={`${p.ofd.linehaul_at_risk.toLocaleString()} at risk`} />
+        <Stat label="Routes · SPR" value={`${p.needs.routes} · ${p.needs.spr}`} />
+        <Stat label="Headcount needed" value={p.needs.headcount} sub={`expected show ${p.show.expected}`} />
+        <Stat label="TPH (with indirect)" value={p.labor_plan.totals.tph_with_indirect} sub={`${p.labor_plan.totals.tph_without_indirect} without`} />
+        <Stat label="Hours needed / paid" value={`${p.labor_plan.totals.needed_hours} / ${p.labor_plan.totals.show_hours}`} />
+      </StatRow>
+    </Card>
+  );
+}
+
+function PlanOptions({ v }: { v: ShiftPlanView }) {
+  const o = v.plan!.options;
+  return (
+    <Card title="Staffing options">
+      <DataTable
+        testId="plan-options"
+        columns={[
+          {
+            key: "name",
+            label: "Option",
+            render: (x) => (
+              <span>
+                {x.name} {x.key === o.recommended && <span className="pill pill--good"><span aria-hidden>★</span> Recommended</span>}
+              </span>
+            ),
+          },
+          { key: "planned_volume", label: "Planned volume", num: true, value: (x) => x.planned_volume.toLocaleString() },
+          { key: "at_risk_volume_covered", label: "At-risk covered", num: true },
+          { key: "peak_heads_needed", label: "Peak heads", num: true },
+          { key: "needed_hours", label: "Needed h", num: true },
+          { key: "paid_hours", label: "Paid h", num: true },
+          { key: "tph", label: "TPH", num: true },
+          { key: "vet", label: "VET", num: true },
+          { key: "vto", label: "VTO", num: true },
+          { key: "offer", label: "Offer" },
+        ]}
+        rows={o.options}
+        rowKey={(x) => x.key}
+        rowClass={(x) => (x.key === o.recommended ? "row-recommended" : undefined)}
+      />
+      <p className="co-why" data-testid="plan-why">
+        <strong>Why:</strong> {o.why}
+      </p>
+      {o.same_staffing && <p className="muted co-why">All options need the same staffing tonight — no trade-off to decide.</p>}
+      <p className="muted co-why">Rule ({o.rule.startsWith("proposed") ? "proposed" : "observed"}): {o.rule.replace(/^proposed:\s*/, "")}</p>
+    </Card>
+  );
+}
+
+function TruckfileRefreshLog({ v }: { v: ShiftPlanView }) {
+  const rows = [...v.truckfile_refreshes].reverse();
+  return (
+    <Card title={`Truckfile refreshes (${rows.length})`}>
+      <p className="muted" style={{ marginTop: 0 }}>
+        <ActionClassChip cls="auto" /> Refreshed hourly by the agents, no approval needed — it only reads the latest trip
+        information into tomorrow's truckfile.
+      </p>
+      <DataTable
+        testId="truckfile-refreshes"
+        columns={[
+          { key: "clock", label: "Time", render: (x) => <span className="tabular">{x.clock}</span> },
+          { key: "changes", label: "Changes", num: true },
+          { key: "version", label: "Truckfile version", num: true, value: (x) => `v${x.version}` },
+        ]}
+        rows={rows}
+        rowKey={(x) => x.clock}
+        maxHeight={260}
+        empty="No refreshes yet — the first runs within the hour."
+      />
+    </Card>
+  );
+}
+
 function PlanTab({ c }: { c: CloseoutT }) {
   const p = c.plan;
-  if (!p) return <Card title="Tomorrow's plan"><p className="muted">The manager builds the plan at 18:00 (or when re-planning is requested after the final truckfile).</p></Card>;
+  if (!p) return null;
   const max = Math.max(...p.aisles.map((a) => a.volume), 1);
   return (
     <div className="stack" data-testid="tomorrow-plan">

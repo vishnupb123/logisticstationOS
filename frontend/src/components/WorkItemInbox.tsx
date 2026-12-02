@@ -4,6 +4,7 @@
 // the simulated clock. Agent recommendations are approved / dismissed here
 // (the human-approval gate); everything else is completed / dismissed.
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { useStation } from "../api/runtime";
 import { type WorkItem, useWorkItem } from "../api/runtimeV2";
 import { type Column, DataTable } from "./DataTable";
@@ -32,6 +33,8 @@ function Actions({ w }: { w: WorkItem }) {
     return <span className="muted wi__closed">{w.closed_clock ? `closed ${w.closed_clock}` : "—"}</span>;
   }
   const isRec = w.recommendation_id !== undefined && w.recommendation_id !== null;
+  const label =
+    w.kind === "floor_action" ? "Done on floor" : w.kind === "plan_approval" ? "Approve plan" : isRec ? "Approve" : "Complete";
   return (
     <span className="wi__actions">
       <button
@@ -40,8 +43,13 @@ function Actions({ w }: { w: WorkItem }) {
         onClick={() => m.mutate({ id: w.id, verb: "complete" })}
         data-testid={`wi-complete-${w.id}`}
       >
-        {isRec ? "Approve" : "Complete"}
+        {label}
       </button>
+      {w.kind === "plan_approval" && (
+        <Link className="button button--sm" to="/closeout?tab=plan" data-testid={`wi-plan-link-${w.id}`}>
+          View plan
+        </Link>
+      )}
       <button
         className="button button--sm"
         disabled={m.isPending}
@@ -104,6 +112,8 @@ export function WorkItemInbox({
           {w.title}
           {w.carried && <span className="wi__tag">carried over</span>}
           {w.recommendation_id != null && <span className="wi__tag">agent recommendation</span>}
+          {w.kind === "floor_action" && <span className="wi__tag">⚑ floor · {w.ref}</span>}
+          {w.kind === "plan_approval" && <span className="wi__tag">needs approval · {w.ref}</span>}
         </span>
       ),
       filter: true,

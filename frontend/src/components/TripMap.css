@@ -1,0 +1,222 @@
+.tmap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tmap__leaflet {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.12));
+  z-index: 0; /* keep Leaflet panes under drawers and dialogs */
+}
+
+/* facility pins */
+.tmap-pin {
+  display: inline-block;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: var(--surface-1);
+  border: 2px solid var(--text-secondary);
+}
+
+.tmap-pin--station {
+  border-radius: 3px;
+  background: var(--text-primary);
+  border-color: var(--surface-1);
+  box-shadow: 0 0 0 2px var(--text-primary);
+}
+
+.tmap-pin--port {
+  border-radius: 2px;
+  transform: rotate(45deg);
+  border-color: var(--sequential-700);
+}
+
+.tmap__legend .tmap-pin {
+  width: 10px;
+  height: 10px;
+  vertical-align: middle;
+  margin-right: 4px;
+}
+
+/* legs */
+.tmap-leg {
+  stroke: var(--series-1);
+}
+
+.tmap-leg--ferry {
+  stroke: var(--sequential-700);
+}
+
+.tmap-route {
+  stroke: var(--text-secondary);
+}
+
+.tmap-line {
+  display: inline-block;
+  width: 22px;
+  height: 0;
+  border-top: 3px solid var(--series-1);
+  vertical-align: middle;
+  margin-right: 4px;
+}
+
+.tmap-line--ferry {
+  border-top: 3px dashed var(--sequential-700);
+}
+
+/* trucks */
+.tmap-truck {
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid var(--surface-1);
+  background: var(--series-1);
+  color: #fff;
+  font: 600 11px/18px system-ui, sans-serif;
+  text-align: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.tmap-truck--ferry {
+  background: var(--sequential-700);
+}
+
+.tmap-truck--wait {
+  background: var(--status-serious);
+}
+
+.tmap-truck--pending {
+  background: var(--text-secondary);
+}
+
+.tmap-tip {
+  font-weight: 600;
+}
+
+.tmap__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.linklike {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--series-1);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* weather overlay (synthetic model): advisory = status-warning,
+   warning = status-serious, severe = status-critical; forecast dashed */
+.tmap__wxbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12px;
+}
+
+.tmap__wxtoggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tmap-wx {
+  stroke-opacity: 0.9;
+  fill-opacity: 0.16;
+}
+
+.tmap-wx--advisory {
+  stroke: var(--status-warning);
+  fill: var(--status-warning);
+}
+
+.tmap-wx--warning {
+  stroke: var(--status-serious);
+  fill: var(--status-serious);
+}
+
+.tmap-wx--severe {
+  stroke: var(--status-critical);
+  fill: var(--status-critical);
+}
+
+.tmap-wx--none {
+  stroke: var(--text-muted);
+  fill: var(--text-muted);
+}
+
+.tmap-crossing {
+  stroke-opacity: 0.35;
+  stroke-linecap: round;
+  fill: none;
+}
+
+.tmap-crossing--none {
+  stroke: var(--status-good);
+}
+
+.tmap-crossing--advisory {
+  stroke: var(--status-warning);
+}
+
+.tmap-crossing--warning {
+  stroke: var(--status-serious);
+}
+
+.tmap-crossing--severe {
+  stroke: var(--status-critical);
+}
+
+.tmap-wxkey {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--text-muted);
+  vertical-align: middle;
+  margin-right: 4px;
+  box-sizing: border-box;
+}
+
+.tmap-wxkey--advisory {
+  border-color: var(--status-warning);
+  background: color-mix(in srgb, var(--status-warning) 25%, transparent);
+}
+
+.tmap-wxkey--warning {
+  border-color: var(--status-serious);
+  background: color-mix(in srgb, var(--status-serious) 25%, transparent);
+}
+
+.tmap-wxkey--severe {
+  border-color: var(--status-critical);
+  background: color-mix(in srgb, var(--status-critical) 25%, transparent);
+}
+
+.tmap-wxkey--dashed {
+  border-style: dashed;
+}
+
+.tmap-line--risk {
+  border-top: 6px solid color-mix(in srgb, var(--status-critical) 40%, transparent);
+}
+
+.tmap-line--ok {
+  border-top: 6px solid color-mix(in srgb, var(--status-good) 40%, transparent);
+  width: 14px;
+  margin-right: 2px;
+}
+
+.tmap-line--risk {
+  width: 14px;
+}

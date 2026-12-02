@@ -76,6 +76,7 @@ class Closeout:
         self.gtdr: list[dict] = []
         self.ferry_checks: list[dict] = []
         self.truckfile_log: list[dict] = []
+        self.truckfile_refreshes: list[dict] = []
         self.truckfile_version = 0  # 0 = draft; 1 = final; >1 = revised after final
         self.final_published_at: float | None = None
         self.plan: dict | None = None
@@ -119,6 +120,11 @@ class Closeout:
                     "known_cancelled": False,
                     "added": False,
                     "last_checked": None,
+                    # facility sequence for the trip map (synthetic codes)
+                    "legs": t.legs,
+                    "operator_type": t.operator_type,
+                    "tractor": t.tractor,
+                    "trailer": t.trailer,
                 }
             )
         # revisions: (reveal_minute, trip index, field, value, needs_ferry_check, why)
@@ -177,13 +183,23 @@ class Closeout:
                     }
                 )
             else:
+                arr = rng.choice((200, 230, 260))
                 self.trips.append(
                     {
                         "trip_id": f"LH-X{rng.randrange(100, 999)}",
                         "origin": "XDOCK-W1",
                         "via_ferry": False,
                         "sailing": None,
-                        "planned_arrival": rng.choice((200, 230, 260)),
+                        "legs": [
+                            {
+                                "from": "XDOCK-W1",
+                                "to": "STATION",
+                                "mode": "road",
+                                "planned_depart": arr - 150,
+                                "planned_arrive": arr,
+                            }
+                        ],
+                        "planned_arrival": arr,
                         "planned_volume": 0,
                         "known_delay": 0.0,
                         "known_volume": 0,
@@ -375,7 +391,6 @@ class Closeout:
             self._ferry_schedule(),
             self._revision_feed(),
             self._inbound_watch(),
-            self._pallet_truck(),
             self._scrub_schedule(),
             self._manager_schedule(),
             self._callout_feed(),
@@ -399,7 +414,54 @@ class Closeout:
     # --- inbound / outbound trailers → GTDR -------------------------------------------
 
     def _new_gtdr(self, direction, trailer, place, scheduled, actual, units, reason, door=None):
+        return self.new_gtdr(direction, trailer, place, scheduled, actual, units, reason, door=door)
+
+    def gtdr_by_id(self, gtdr_id: str) -> dict | None:
+        return next((g for g in self.gtdr if g["gtdr_id"] == gtdr_id), None)
+
+    def phases_complete(self, g: dict) -> None:
+        """v2.4: both GTDR phases done on the yard/dock → the supervisor files it."""
+        g["status"] = "drafted" if self.drafted_gtdr else "open"
+        g["phases_done_clock"] = _clock(self.env.now / 60)
+        self.task(
+            "supervisor",
+            "gtdr",
+            f"File {g['gtdr_id']} ({g['trailer']})",
+            self.cfg.gtdr_minutes,
+            1,
+            gtdr_id=g["gtdr_id"],
+        )
+
+    def new_gtdr(
+        self,
+        direction,
+        trailer,
+        place,
+        scheduled,
+        actual,
+        units,
+        reason,
+        door=None,
+        phases: list[dict] | None = None,
+        truck: str | None = None,
+    ):
+        """A GTDR record. v2.4: with `phases` (outside/inside checklists done by
+        the PM associate) the supervisor's filing task waits until both phases
+        are done; without them (a trailer the dock team received earlier) the
+        phases were done at arrival and the record goes straight to filing."""
         self._gid += 1
+        if phases is None:
+            phases = [
+                {
+                    "phase": ph,
+                    "label": f"{ph.capitalize()} phase",
+                    "items": [],
+                    "status": "done",
+                    "done_clock": _clock(actual),
+                    "by": "dock team at arrival",
+                }
+                for ph in ("outside", "inside")
+            ]
         g = {
             "gtdr_id": f"GTDR-{self._gid:04d}",
             "direction": direction,
@@ -417,8 +479,14 @@ class Closeout:
             "opened": self.env.now / 60,
             "opened_clock": _clock(self.env.now / 60),
             "filed_clock": None,
+            "phases": phases,
+            "truck": truck,
+            "phases_done_clock": None,
         }
         self.gtdr.append(g)
+        if any(p["status"] != "done" for p in phases):
+            g["status"] = "in_progress"
+            return g
         self.task(
             "supervisor",
             "gtdr",
@@ -471,46 +539,6 @@ class Closeout:
                     "unplanned late network trailer — volume rolls to next cycle",
                 )
             yield self.env.timeout(5 * 60)
-
-    def _pallet_truck(self):
-        tw = self.twin
-        sched = self.started_at + self.cfg.outbound_pallet_truck_after_minutes
-        yield self.env.timeout(max(0.0, (sched + self.pallet_delay) * 60 - self.env.now))
-        held = sum(1 for p in tw.pkgs if p.status == "held_damaged")
-        units = held + len([b for b in tw.backlog if b["status"] == "retained"]) // 3 + 40
-        tw.log("outbound", f"Outbound pallet truck departed ({units} units)")
-        if self.pallet_delay:
-            self._new_gtdr(
-                "outbound_pallet",
-                f"PT-{self._rng.randrange(100, 999)}",
-                "RETURNS-HUB",
-                sched,
-                self.env.now / 60,
-                units,
-                "carrier late for outbound pallet collection",
-            )
-        else:
-            self._gid += 1
-            self.gtdr.append(
-                {
-                    "gtdr_id": f"GTDR-{self._gid:04d}",
-                    "direction": "outbound_pallet",
-                    "trailer": f"PT-{self._rng.randrange(100, 999)}",
-                    "place": "RETURNS-HUB",
-                    "scheduled": _clock(sched),
-                    "actual": _clock(self.env.now / 60),
-                    "delay_minutes": 0,
-                    "door": None,
-                    "units": units,
-                    "pallets": max(1, math.ceil(units / 60)),
-                    "reason": "on time",
-                    "seal": f"SEAL-{self._rng.randrange(10000, 99999)}",
-                    "status": "filed",
-                    "opened": self.env.now / 60,
-                    "opened_clock": _clock(self.env.now / 60),
-                    "filed_clock": _clock(self.env.now / 60),
-                }
-            )
 
     def draft_gtdrs(self, source: str) -> str:
         self.drafted_gtdr = True
@@ -579,6 +607,9 @@ class Closeout:
 
     def _reveal(self, r: dict, how: str) -> None:
         t = self.trips[r["trip"]]
+        if t.get("arrived_early"):
+            r["revealed"], r["revealed_at"] = True, self.env.now / 60
+            return  # v2.4: already here — the trailer itself is the truth
         before = t[r["field"]]
         t[r["field"]] = r["value"]
         r["revealed"], r["revealed_at"] = True, self.env.now / 60
@@ -715,6 +746,45 @@ class Closeout:
                 f"{login} won't be in tomorrow — expected headcount down by one.",
             )
 
+    def approve_plan(self, source: str) -> str:
+        """v2.3: a person approves the current draft of tomorrow's plan."""
+        if self.plan is None:
+            return "no-op: no plan drafted yet"
+        if self.plan.get("status") == "approved":
+            return f"no-op: plan v{self.plan['version']} is already approved"
+        self.plan["status"] = "approved"
+        self.plan["approved_by"] = source
+        self.plan["approved_clock"] = _clock(self.env.now / 60)
+        wi = self.twin.work_items.by_id(self.plan.get("approval_item") or "")
+        if wi:
+            self.twin.work_items.resolve_item(wi, f"approved ({source})")
+        for h in self.plan_history:
+            if h["version"] == self.plan["version"]:
+                h["approved"] = True
+        return f"tomorrow's plan v{self.plan['version']} approved"
+
+    def refresh_truckfile(self, source: str) -> str:
+        """v2.3: the agents' hourly truckfile refresh (no approval needed —
+        it only reads): pull ferry status and pushed network revisions into
+        tomorrow's truckfile, so the plan is always built on the latest."""
+        now = self.env.now / 60
+        before = len(self.truckfile_log)
+        for r in self.revisions:
+            if not r["revealed"] and r["at"] <= now:
+                self._reveal(r, "hourly truckfile refresh")
+        for t in self.trips:
+            if t["via_ferry"]:
+                t["last_checked"] = _clock(now)
+        changes = len(self.truckfile_log) - before
+        self.truckfile_refreshes.append(
+            {"clock": _clock(now), "changes": changes, "version": self.truckfile_version}
+        )
+        return (
+            f"truckfile refreshed ({changes} change(s) pulled in)"
+            if changes
+            else ("truckfile refreshed — no changes")
+        )
+
     def request_replan(self, source: str) -> str:
         if self.final_published_at is None:
             return "no-op: no final truckfile yet — nothing to plan from"
@@ -731,10 +801,12 @@ class Closeout:
         pick = self.c.cycle.pick_start_minute
         in_time = at_risk = cancelled = 0
         for t in self.trips:
-            if t["known_cancelled"]:
+            if t["known_cancelled"] and not t.get("arrived_early"):
                 cancelled += t["known_volume"]
                 continue
             eta = t["planned_arrival"] + t["known_delay"]
+            if t.get("arrived_early"):
+                eta = -1  # already here
             if eta <= pick - 60:
                 in_time += t["known_volume"]
             else:
@@ -751,10 +823,19 @@ class Closeout:
             st["rolled_over"]
             + st["cluster_transfer"]
             + st["left_behind"]
+            + st["wrong_route"]  # v2.4: returned by the driver of the other route
             + reattempt
             + tw.counters["late_trailer_units"]
         )
+        pm = getattr(tw, "pm", None)
+        on_floor = pm.on_floor_for_tomorrow() if pm else 0
+        early = max(
+            0, sum(t["known_volume"] for t in self.trips if t.get("arrived_early")) - on_floor
+        )
         return {
+            # v2.4: tomorrow's linehauls that already arrived today (in linehaul_in_time)
+            "already_on_floor": on_floor,
+            "arrived_on_trailer": early,
             "linehaul_in_time": in_time,
             "linehaul_at_risk": at_risk,
             "cancelled": cancelled,
@@ -762,6 +843,7 @@ class Closeout:
             "rollover": st["rolled_over"],
             "cluster_transfer": st["cluster_transfer"],
             "reattempt": reattempt,
+            "wrong_route": st["wrong_route"],
             "late_trailer": tw.counters["late_trailer_units"],
             "ofd_volume": in_time + carry,
         }
@@ -861,9 +943,14 @@ class Closeout:
         """v1 entry point → post an opportunity (associates submit, station accepts)."""
         return self.opportunities.post(kind.upper(), n, None, source)
 
-    def labor_plan(self) -> dict:
-        """Tomorrow's labor plan v2 from the truckfile as currently known."""
+    def labor_plan(self, share: float | None = None) -> dict:
+        """Tomorrow's labor plan v2 from the truckfile as currently known —
+        staffed for the OFD volume plus `share` of the linehaul volume at risk
+        of arriving after pick start (v2.3; default: the recommended option)."""
         ofd = self.known_ofd()
+        if share is None:
+            share = self._option_share(self.recommended_option()[0])
+        volume = ofd["ofd_volume"] + ofd["linehaul_at_risk"] * share
         sched = sum(
             1
             for p in self.roster
@@ -871,7 +958,7 @@ class Closeout:
         ) + sum(1 for p in self.roster if p["vet"])
         return lp.build_plan(
             self.c,
-            ofd["ofd_volume"],
+            volume,
             scheduled={"Single Cycle": sched},
             attendance={"Single Cycle": self.c.labor.attendance_rate},
             planned_rollover=ofd["carryover"],
@@ -897,22 +984,26 @@ class Closeout:
             "frames": list(frames.values()),
             "offers_made": None,
         }
-        made = []
+        # v2.3: VET/VTO needs approval — the plan only *recommends* offers; they are
+        # posted by an approved `post_opportunity` (agent recommendation or button)
+        recommended = []
         for rec in self.opportunities.recommendations():
             open_same = [
                 o
                 for o in self.opportunities.items
                 if o["status"] == "open" and o["type"] == rec["type"] and o["frame"] == rec["frame"]
             ]
-            if open_same:
+            if open_same or not self.opportunities.eligible(rec["type"]):
                 continue
-            eligible = len(self.opportunities.eligible(rec["type"]))
-            if eligible == 0:
-                continue
-            # post enough headcount to cover the gap; acceptance is capped at the need
-            n = rec["headcount"]
-            made.append(self.opportunities.post(rec["type"], n, rec["frame"], "manager"))
-        out["offers_made"] = "; ".join(made) if made else None
+            recommended.append(rec)
+        out["offers_recommended"] = recommended
+        out["offers_made"] = (
+            "; ".join(
+                f"recommend {r['type']} {r['headcount']} ({r['frame']}) — awaiting approval"
+                for r in recommended
+            )
+            or None
+        )
         return out
 
     def _slots(self, plan: dict) -> list[tuple[str, str]]:
@@ -971,6 +1062,95 @@ class Closeout:
             self.plan["rotation_violations"] = stats["violations"]
             self.plan["rotation_compliance"] = stats["compliance"]
 
+    #: v2.3 staffing options: share of the at-risk linehaul volume each one staffs for.
+    OPTION_SHARES = (
+        ("lean", "Lean — TPH first", 0.0),
+        ("balanced", "Balanced", 0.5),
+        ("safe", "Safe — risk first", 1.0),
+    )
+
+    def recommended_option(self) -> tuple[str, str]:
+        """Proposed rule: lean when no linehaul volume is at risk of arriving
+        after pick start; safe when it is over 15 % of OFD; else balanced."""
+        ofd = self.known_ofd()
+        at_risk, base = ofd["linehaul_at_risk"], max(1, ofd["ofd_volume"])
+        share = at_risk / base
+        if at_risk == 0:
+            return "lean", "No linehaul volume is at risk of arriving late — plan lean for TPH."
+        if share > 0.15:
+            return "safe", (
+                f"{at_risk:,} packages ({share:.0%} of OFD) may arrive after pick start — "
+                "staff for all of it."
+            )
+        return "balanced", (
+            f"{at_risk:,} packages ({share:.0%} of OFD) may arrive after pick start — "
+            "staff for half of it; the rest is covered by the Inbound agent's levers "
+            "(pick-start move, VET on the night)."
+        )
+
+    def _option_share(self, key: str) -> float:
+        return next(sh for k, _, sh in self.OPTION_SHARES if k == key)
+
+    def plan_options(self, hc: dict) -> dict:
+        """v2.3: three ways to staff tomorrow, so the manager approves a
+        trade-off, not a single number. Each option runs the same hourly
+        labour plan for a different volume (OFD + a share of the at-risk
+        linehaul volume) against the same roster, so its VET/VTO is exactly
+        what the plan would post. TPH = planned volume ÷ paid hours (expected
+        show hours + VET hours − VTO hours)."""
+        ofd = hc["ofd"]
+        at_risk = ofd["linehaul_at_risk"]
+        rec, why = self.recommended_option()
+        opts = []
+        for key, name, share in self.OPTION_SHARES:
+            vol = ofd["ofd_volume"] + at_risk * share
+            p = self.labor_plan(share=share)
+            frames = lp.frame_gaps(p)
+            main = next((f for f in frames if f["frame"] == "Single Cycle"), None) or (
+                frames[0]
+                if frames
+                else {"shortfall": 0.0, "surplus": 0.0, "start_minute": 0, "end_minute": 0}
+            )
+            win_h = (main["end_minute"] - main["start_minute"]) / 60
+            vet = max(0, math.ceil(main["shortfall"] - 0.25))
+            vto = max(0, math.floor(main["surplus"] - 0.5))
+            paid = p["totals"]["show_hours"] + (vet - vto) * win_h
+            idx = [
+                i
+                for i, h in enumerate(p["hour_minutes"])
+                if main["start_minute"] <= h < main["end_minute"]
+            ]
+            opts.append(
+                {
+                    "key": key,
+                    "name": name,
+                    "planned_volume": int(vol),
+                    "peak_heads_needed": max((p["needed_by_hour"][i] for i in idx), default=0.0),
+                    "at_risk_volume_covered": int(at_risk * share),
+                    "needed_hours": p["totals"]["needed_hours"],
+                    "paid_hours": round(paid, 1),
+                    "tph": round(vol / paid, 1) if paid else None,
+                    "vet": vet,
+                    "vto": vto,
+                    "offer": f"VET {vet}" if vet else f"VTO {vto}" if vto else "none",
+                }
+            )
+        same = len({o["offer"] for o in opts}) == 1
+        if same:
+            why += (
+                f" All three options need the same staffing ({opts[0]['offer']} VET/VTO) — "
+                "the roster already covers the late volume, so there is no trade-off tonight."
+            )
+        return {
+            "options": opts,
+            "recommended": rec,
+            "same_staffing": same,
+            "why": why,
+            "expected_show": hc["show"]["expected"],
+            "rule": "proposed: lean if no at-risk volume; safe if at-risk volume > 15 % of "
+            "OFD; else balanced. Same hourly labour plan and roster for every option.",
+        }
+
     def build_plan(self, label: str) -> dict:
         hc = self.headcount_plan(label)
         need = hc["needs"]
@@ -1012,9 +1192,19 @@ class Closeout:
                 a["where"] = f"Stow Z{zi + 1} ({z[0]}–{z[-1]})"
                 zi += 1
         version = (self.plan["version"] + 1) if self.plan else 1
+        prev_item = (self.plan or {}).get("approval_item")
+        if prev_item:
+            wi = self.twin.work_items.by_id(prev_item)
+            if wi:
+                self.twin.work_items.resolve_item(wi, f"superseded by plan v{version}")
         self.plan = {
             **hc,
             "version": version,
+            # v2.3: a plan is a draft until a person approves it
+            "status": "draft",
+            "approved_by": None,
+            "approved_clock": None,
+            "options": self.plan_options(hc),
             "labor_plan": plan_v2,
             "aisles": [{"aisle": a, "volume": load[a], "routes": routes_in[a]} for a in aisles],
             "zones": [
@@ -1027,6 +1217,14 @@ class Closeout:
             "callouts_seen": len(self.callouts),
         }
         self._apply_rotation(assignments, stats)
+        self.plan["approval_item"] = self.twin.work_items.add(
+            kind="plan_approval",
+            title=f"Approve tomorrow's shift plan v{version} (headcount, rotation, TPH)",
+            owner="manager",
+            started_by="Shift Planning agent",
+            ref=f"plan-v{version}",
+            source_ref={"plan_version": version},
+        )["id"]
         self.plan_history.append(
             {
                 "version": version,
@@ -1077,7 +1275,14 @@ class Closeout:
                 f"{len(self.trips)} trips; known OFD volume {ofd['ofd_volume']:,} "
                 f"({ofd['linehaul_at_risk']:,} at risk of arriving after pick start).",
             )
-            return f"final truckfile v1 published (OFD {ofd['ofd_volume']:,})"
+            # v2.4: the final truckfile runs the whole plan at once — headcount,
+            # VET/VTO recommendation, options, rotation, calculators (the
+            # next-shift pack); a draft until a person approves it
+            p = self.build_plan("final truckfile")
+            return (
+                f"final truckfile v1 published (OFD {ofd['ofd_volume']:,}); next-shift plan "
+                f"v{p['version']} drafted"
+            )
         if kind == "in_station_scrub":
             return self._in_station_scrub()
         if kind == "on_road_scrub":
@@ -1088,10 +1293,7 @@ class Closeout:
             return f"need {hc['needs']['headcount']} vs expected {hc['show']['expected']}: " + (
                 hc["offers_made"] or "no offers needed"
             )
-        if kind == "build_plan":
-            p = self.build_plan("daily plan")
-            return f"plan v{p['version']} built (rotation {p['rotation_compliance']:.0%})"
-        if kind in ("final_review", "replan"):
+        if kind in ("build_plan", "final_review", "replan"):
             stale = self.plan is None or self.plan["truckfile_version"] != self.truckfile_version
             hc = self.headcount_plan("review")
             changed = (
@@ -1103,7 +1305,8 @@ class Closeout:
                 return "plan still valid — no change"
             if self.plan is None and self.env.now / 60 < self.cfg.build_plan_minute:
                 return "needs refreshed; " + (hc["offers_made"] or "no offers needed")
-            p = self.build_plan("re-plan" if kind == "replan" else "final review")
+            label = {"replan": "re-plan", "build_plan": "daily plan"}.get(kind, "final review")
+            p = self.build_plan(label)
             return f"re-planned → v{p['version']} ({hc['offers_made'] or 'no new offers'})"
         return "done"
 
@@ -1139,11 +1342,18 @@ class Closeout:
                         reveal_minute=max(0.0, t["planned_arrival"] - 90), delay_minutes=delay
                     )
                 ]
+            arrival = t["planned_arrival"]
+            if t.get("arrived_early"):
+                # v2.4: arrived the day before — already at the station when the
+                # shift starts (its parcels wait on the floor / on the trailer)
+                arrival = max(0.0, self.c.induct.start_minute - 90)
+                delay, delay_known, cancelled, revisions = 0.0, True, False, []
+                volume = t["known_volume"]
             linehauls.append(
                 LinehaulPlan(
                     trip_id=t["trip_id"],
                     origin=t["origin"],
-                    planned_arrival_minute=t["planned_arrival"],
+                    planned_arrival_minute=arrival,
                     delay_minutes=delay,
                     revisions=revisions,
                     cancelled=bool(cancelled),
@@ -1184,7 +1394,7 @@ class Closeout:
         cfg.carried_work_items = [
             {k: v for k, v in it.items() if k not in ("id",)}
             for it in self.twin.work_items.open_items()
-            if it["kind"] not in ("agent_recommendation",)
+            if it["kind"] not in ("agent_recommendation", "floor_action", "plan_approval")
         ][:40]
         cfg.labor.flex_pool = max(2, unoffered // 2)
         cfg.description = (
@@ -1221,6 +1431,7 @@ class Closeout:
                 self.plan and self.plan["truckfile_version"] == self.truckfile_version
             ),
             "rotation_compliance": self.plan["rotation_compliance"] if self.plan else None,
+            "plan_approved": bool(self.plan and self.plan.get("status") == "approved"),
             "gtdr_open": sum(1 for g in self.gtdr if g["status"] != "filed"),
         }
 

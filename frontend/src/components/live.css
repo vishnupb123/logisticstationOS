@@ -351,3 +351,70 @@ tr.recv-head td {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Swipe to finish: a van that left without STF is still "staged" — prominent. */
+.stf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 8px;
+  border-radius: 10px;
+  white-space: nowrap;
+  color: var(--on-fill);
+  background: var(--status-critical);
+}
+
+.stf-badge > span {
+  display: inline-grid;
+  place-items: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--on-fill);
+  color: var(--status-critical);
+  font-size: 9px;
+}
+
+.stf-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  border: 1px solid color-mix(in srgb, var(--status-critical) 45%, transparent);
+  background: color-mix(in srgb, var(--status-critical) 8%, var(--surface-1));
+}
+
+.stf-alert > span:nth-child(2) {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.risk-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: none;
+  letter-spacing: 0;
+  padding: 1px 7px;
+  border-radius: 10px;
+  white-space: nowrap;
+  color: var(--status-critical);
+  border: 1px solid color-mix(in srgb, var(--status-critical) 45%, transparent);
+  background: color-mix(in srgb, var(--status-critical) 8%, transparent);
+  vertical-align: middle;
+}
+
+.risk-flag > span {
+  font-size: 8px;
+}
+
+.nowrap {
+  white-space: nowrap;
+}

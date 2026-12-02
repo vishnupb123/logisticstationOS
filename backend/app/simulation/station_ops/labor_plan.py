@@ -53,7 +53,9 @@ def _belt_minutes(cfg: StationOpsConfig, a: float, b: float, sort_end: float) ->
 def flows(cfg: StationOpsConfig, volume: float, *, pick_start: float | None = None) -> dict:
     """Volume through each flow driver per hour (planned)."""
     hours = hours_axis(cfg)
-    sort_end = pick_start if pick_start is not None else cfg.cycle.pick_start_minute
+    pick_at = pick_start if pick_start is not None else cfg.cycle.pick_start_minute
+    # induct finishes, sequencing runs, then pick & stage starts
+    sort_end = pick_at - cfg.cycle.sequencing_minutes
     total_belt = _belt_minutes(cfg, cfg.induct.start_minute, sort_end, sort_end) or 1.0
     ic = cfg.induct
     auto_cap = ic.automated_lines * ic.automated_rate_pph
@@ -61,8 +63,8 @@ def flows(cfg: StationOpsConfig, volume: float, *, pick_start: float | None = No
     auto_share = auto_cap / max(1.0, auto_cap + manual_cap) if ic.automated_lines else 0.0
     auto_share = min(auto_share, ic.conveyable_share)
     waves = cfg.outbound.wave_stage_by_minutes
-    pick_end = max(waves) if waves else sort_end + 120
-    pick_minutes = max(30.0, pick_end - sort_end)
+    pick_end = max(waves) if waves else pick_at + 120
+    pick_minutes = max(30.0, pick_end - pick_at)
     dock_open = cfg.induct.start_minute - cfg.unload_lead_minutes
     arrivals = [0.0] * len(hours)
     for t in cfg.linehauls:
@@ -98,7 +100,7 @@ def flows(cfg: StationOpsConfig, volume: float, *, pick_start: float | None = No
         out["manual_induct"].append(ind * (1 - auto_share))
         out["noncon"].append(ind * (1 - ic.conveyable_share))
         out["stow"].append(ind * (1 - cfg.quality.high_value_rate))
-        pick_overlap = max(0.0, min(h + 60, pick_end) - max(h, sort_end))
+        pick_overlap = max(0.0, min(h + 60, pick_end) - max(h, pick_at))
         out["pick"].append(volume * pick_overlap / pick_minutes)
         out["hv"].append(ind * cfg.quality.high_value_rate)
         rts_win = [g for g in cfg.labor_plan.work_groups if "rts" in g.paths]
@@ -128,6 +130,15 @@ def needed_matrix(cfg: StationOpsConfig, volume: float, *, pick_start: float | N
                 hc = drv[i] / spec["rate"] if spec["rate"] else 0.0
             row.append(round(hc, 1))
         paths[path] = row
+    # indirect headcount rules (Settings): e.g. minimum 1 pusher for 3 induct
+    for proc, rule in cfg.settings.indirect_hc_rules.items():
+        if proc not in paths or not rule.get("per"):
+            continue
+        src = ("auto_induct_loader", "induct") if rule.get("of") == "induct" else (rule["of"],)
+        for i in range(len(hours)):
+            direct = sum(paths.get(x, [0.0] * len(hours))[i] for x in src)
+            if direct > 0:
+                paths[proc][i] = round(max(paths[proc][i], math.ceil(direct / rule["per"])), 1)
     return {"hours": hours, "paths": paths, "flows": fl}
 
 

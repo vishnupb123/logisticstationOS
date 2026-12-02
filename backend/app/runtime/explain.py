@@ -295,6 +295,8 @@ def dea(tw: StationOpsTwin, loop, replay: dict | None) -> Analysis:  # noqa: C90
             cats[
                 f"found after its van left → cluster transfer ({(p.left_reason or '?').replace('_', ' ')})"
             ] += 1
+        elif st == "wrong_route":
+            cats["slipped into another route's bag (missing, not found in time)"] += 1
         elif st == "held_damaged":
             cats["damaged beyond repair"] += 1
         elif st == "cancelled_inbound":
@@ -451,14 +453,24 @@ def otd(tw: StationOpsTwin, loop, replay: dict | None) -> Analysis:  # noqa: C90
         if r.staged_at and r.staged_at > r.planned_depart - LOAD_WINDOW_S:
             why.append(f"staged late at {clock(r.staged_at / 60)}")
             causes["late staging"] += 1
+        if r.left_at is not None and r.departed_at - r.left_at > 60:
+            # every cart scanned and the van gone, but no swipe to finish until later
+            how = "after a reminder" if r.swipe_reminded_at is not None else "when chased"
+            why.append(
+                f"van left the yard {clock(r.left_at / 60)} but the driver swiped to finish only "
+                f"at {clock(r.departed_at / 60)} ({how})"
+            )
+            causes["no swipe to finish within the wave"] += 1
         lines.append(
-            f"{r.route_id} ({r.dsp}) left {clock(r.departed_at / 60)}, "
-            f"{(r.departed_at - r.planned_depart) / 60:.0f} min late: "
+            f"{r.route_id} ({r.dsp}) swiped to finish {clock(r.departed_at / 60)}, "
+            f"{(r.departed_at - r.planned_depart) / 60:.0f} min after its wave ended: "
             + ("; ".join(why) or "late load")
         )
     head = (
         f"OTD is {_pct(m['otd'].value)} against the current plan ({_pct(m['otd_original_plan'].value)} "
-        f"against the original wave plan): {len(late)} of {len(dep)} departed routes left late."
+        f"against the original wave plan): {len(late)} of {len(dep)} departed routes left late. "
+        "A route departs only when its driver has scanned every cart and swiped to finish; after "
+        "the end of its wave that is a late departure."
     )
     pending_late = [
         r
@@ -466,7 +478,9 @@ def otd(tw: StationOpsTwin, loop, replay: dict | None) -> Analysis:  # noqa: C90
         if r.departed_at is None and not r.sidelined and tw.env.now > r.planned_depart
     ]
     if pending_late:
-        head += f" {len(pending_late)} more route(s) are past their departure time."
+        unswiped = sum(1 for r in pending_late if r.swipe_pending)
+        head += f" {len(pending_late)} more route(s) are past the end of their wave"
+        head += f" ({unswiped} already left without swiping to finish)." if unswiped else "."
     sections = [
         Section(
             title="Causes",

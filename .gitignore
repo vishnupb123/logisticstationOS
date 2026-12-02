@@ -54,3 +54,8 @@ images/
 # Owner-supplied v2 study material (real screenshots + site definitions).
 # Same rule: local learning only, never commit.
 V2/
+# Owner-supplied v2.1 study material (real dashboards, route tracking,
+# ferry/linehaul tracking). Same rule: local learning only, never commit.
+images_new/
+linehaul_details_view/
+Calculator/

@@ -14,7 +14,8 @@ import type { InductArea } from "../../api/runtimeV2";
 import { type Column, DataTable } from "../../components/DataTable";
 import { DataUpdated } from "../../components/DataUpdated";
 import { IntervalToggle, type IntervalSize } from "../../components/IntervalToggle";
-import { LiveGate, Pill, Stat, StatRow, Tabs } from "../../components/live";
+import { CompletionRiskFlag, LiveGate, Pill, Stat, StatRow, Tabs } from "../../components/live";
+import { BeltCards, FlowBalanceCard } from "./SortFlow";
 import "../../components/StatusTree.css";
 
 const SERIES = [
@@ -41,10 +42,7 @@ export function SortOverview() {
       <LiveGate>
         {(s) =>
           tab === "Overall status" ? (
-            <div className="stack">
-              <InductOverallCard s={s} />
-              <Body s={s} />
-            </div>
+            <Body s={s} />
           ) : tab === "Induct areas" ? (
             <InductAreas s={s} />
           ) : (
@@ -122,7 +120,7 @@ function InductAreas({ s }: { s: LiveState }) {
   const tone = (a: InductArea) => (a.status === "Running" ? "running" : a.status === "Down" ? "down" : "planned");
   const cols: Column<InductArea>[] = [
     { key: "line", label: "Line" },
-    { key: "type", label: "Type", render: (a) => (a.type === "Automated" ? "Automated line" : "Manual line") },
+    { key: "type", label: "Type", render: (a) => (a.type === "Automated" ? "Automated line" : a.type === "Manual" ? "Manual line" : "NC flexi belt") },
     {
       key: "status",
       label: "Status",
@@ -134,7 +132,9 @@ function InductAreas({ s }: { s: LiveState }) {
       ),
     },
     { key: "inductor", label: "Inductor", value: (a) => a.inductor ?? "—" },
-    { key: "target_pph", label: "Target PPH", num: true },
+    { key: "benchmark_pph", label: "Benchmark PPH", num: true },
+    { key: "actual_pph", label: "Actual PPH", num: true },
+    { key: "pct_of_benchmark", label: "% of benchmark", num: true, render: (a) => pctv(a.pct_of_benchmark, 0) },
     {
       key: "pph_last_hour",
       label: "PPH (last hour)",
@@ -149,17 +149,20 @@ function InductAreas({ s }: { s: LiveState }) {
     { key: "inducted", label: "Inducted", num: true },
     { key: "lost_hours", label: "Lost hours", num: true, render: (a) => a.lost_hours.toFixed(2) },
     { key: "stops", label: "Stops", num: true },
+    { key: "downtime_dpmo", label: "Downtime DPMO", num: true },
+    { key: "paused_minutes", label: "Paused (min)", num: true },
+    { key: "fast_start", label: "Fast start", value: (a) => (a.fast_start ? `${a.fast_start.status}${a.fast_start.first_scan ? ` · ${a.fast_start.first_scan}` : ""}` : "—") },
     { key: "no_read", label: "No-read", num: true },
     { key: "multi_read", label: "Multi-read", num: true },
     { key: "misapplied_label", label: "Misapplied label", num: true },
   ];
   const auto = areas.filter((a) => a.type === "Automated");
-  const manual = areas.filter((a) => a.type === "Manual");
+  const manual = areas.filter((a) => a.type !== "Automated");
   return (
     <div className="stack">
       <StatRow>
         <Stat label="Automated lines" value={auto.length} sub={`${auto.reduce((x, a) => x + a.inducted, 0).toLocaleString()} inducted`} />
-        <Stat label="Manual lines" value={manual.length} sub={`${manual.reduce((x, a) => x + a.inducted, 0).toLocaleString()} inducted`} />
+        <Stat label="Manual / NC lines" value={manual.length} sub={`${manual.reduce((x, a) => x + a.inducted, 0).toLocaleString()} inducted`} />
         <Stat label="Lines down" value={areas.filter((a) => a.status === "Down").length} />
         <Stat label="Lost hours" value={areas.reduce((x, a) => x + a.lost_hours, 0).toFixed(2)} sub="belt gaps 20–120 s (documented)" />
       </StatRow>
@@ -242,6 +245,7 @@ function cumulative(v: number[]) {
 function Body({ s }: { s: LiveState }) {
   const snap = s.snapshot;
   const m = snap.metrics;
+  const fs = s.views.induct_v2.fast_start;
   const [on, setOn] = useState<Record<string, boolean>>({ inducted: true, stowed: true, arrived: true });
   const [cum, setCum] = useState(false);
   const [n, setN] = useState<IntervalSize>(2);
@@ -289,12 +293,31 @@ function Body({ s }: { s: LiveState }) {
     <div className="stack">
       <KpiGrid>
         <Kpi label="Total volume" value={snap.inbound.arrived_volume.toLocaleString()} caption={`arrived · ${snap.induct.inducted.toLocaleString()} inducted`} />
-        <Kpi label="Induct FPH" value={snap.induct.fph_last_hour.toLocaleString()} caption={`target ${(m.induct_fph.target ?? 0).toLocaleString()}`} />
+        <Kpi
+          testId="kpi-induct-fph"
+          label="Induct FPH"
+          value={snap.induct.fph_last_hour.toLocaleString()}
+          caption={
+            <>
+              target {(m.induct_fph.target ?? 0).toLocaleString()} <CompletionRiskFlag inputs={m.induct_fph.inputs} />
+            </>
+          }
+        />
+        <Kpi
+          testId="kpi-fast-start"
+          label="Induct fast start"
+          value={fs ? `${fs.met}/${fs.lines}` : "—"}
+          status={fs && fs.value !== null ? (fs.value >= 1 ? "good" : fs.value >= 0.5 ? "warning" : "critical") : undefined}
+          caption={fs ? `belts scanning within ${fs.window_minutes} min of start` : undefined}
+        />
         <Kpi label="Stow PPH / stower" value={m.stow_pph.value === null ? "—" : Math.round(m.stow_pph.value)} caption={`target ${m.stow_pph.target}`} />
         <Kpi label="Scan compliance" value={pctv(m.scan_compliance.value, 2)} caption={`${snap.induct.no_reads} no-reads`} />
         <Kpi label="Est. stow WIP compliance" value={pctv(m.stow_wip_compliance.value)} caption={`target ${pctv(m.stow_wip_compliance.target, 0)}`} />
         <Kpi label="Stow WIP" value={`${snap.stow.wip_minutes.toFixed(1)} min`} caption={`target ${snap.stow.wip_target_min}/${snap.stow.wip_target_max}`} />
       </KpiGrid>
+      <FlowBalanceCard s={s} />
+      <BeltCards s={s} />
+      <InductOverallCard s={s} />
       <Card
         title="Sortation flow"
         actions={

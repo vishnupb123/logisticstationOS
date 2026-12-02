@@ -120,7 +120,10 @@ def test_advise_mode_queues_recommendations_without_applying():
     loop = StationOpsAgentLoop("advise", futures=1)
     actions = loop.step(twin, build_snapshot(twin, 0))
     assert any(a.status == "pending" for a in actions)
-    assert not any(a["source"].startswith("agent") for a in twin.applied)
+    # only the automatic kinds (driver messages, hourly truckfile refresh) apply
+    assert not any(
+        a["source"].startswith("agent") and a["source"] != "agent_autonomous" for a in twin.applied
+    )
 
 
 def test_arbitration_never_overspends_the_flex_pool():
@@ -135,11 +138,14 @@ def test_arbitration_never_overspends_the_flex_pool():
     assert spent <= build_preset("peak_volume").labor.flex_pool
 
 
-def test_chat_goal_is_pursued_and_applied():
+def test_chat_goal_is_pursued_and_recommended_not_applied():
+    # v2.3: a chat goal plans now but only recommends — people do the floor work
     twin = _twin_at("induct_line_outage", 225)
     loop = StationOpsAgentLoop("advise", futures=1)
+    n = len(twin.applied)
     a = loop.handle_goal(twin, "induct_line_down", "fix it")
-    assert a.kind == "goal" and a.applied and a.applied_effects
+    assert a.kind == "goal" and a.from_chat and a.status == "pending" and a.chosen
+    assert not a.applied and len(twin.applied) == n
 
 
 def test_concurrent_line_outages_are_one_risk():

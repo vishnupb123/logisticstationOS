@@ -21,6 +21,8 @@ export function DataTable<T>({
   empty = "Nothing to show.",
   rowClass,
   testId,
+  onRowClick,
+  selectedKey,
 }: {
   columns: Column<T>[];
   rows: T[];
@@ -29,6 +31,9 @@ export function DataTable<T>({
   empty?: string;
   rowClass?: (row: T) => string | undefined;
   testId?: string;
+  /** Optional row selection (click / Enter); the selected row gets `is-selected`. */
+  onRowClick?: (row: T) => void;
+  selectedKey?: string | null;
 }) {
   const [sort, setSort] = useState<{ key: string; dir: 1 | -1 } | null>(null);
   const [filters, setFilters] = useState<Record<string, string>>({});
@@ -107,7 +112,14 @@ export function DataTable<T>({
             </tr>
           ) : (
             shown.map((r) => (
-              <tr key={rowKey(r)} className={rowClass?.(r)}>
+              <tr
+                key={rowKey(r)}
+                className={[rowClass?.(r), onRowClick ? "is-clickable" : undefined, selectedKey === rowKey(r) ? "is-selected" : undefined].filter(Boolean).join(" ") || undefined}
+                onClick={onRowClick ? () => onRowClick(r) : undefined}
+                onKeyDown={onRowClick ? (e) => { if (e.key === "Enter") onRowClick(r); } : undefined}
+                tabIndex={onRowClick ? 0 : undefined}
+                aria-selected={onRowClick ? selectedKey === rowKey(r) : undefined}
+              >
                 {columns.map((c) => (
                   <td key={c.key} className={c.num ? "num tabular" : undefined}>
                     {c.render ? c.render(r) : (val(c, r) ?? "—")}

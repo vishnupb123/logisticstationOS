@@ -3,6 +3,7 @@
 // and whether that was applied (autopilot, twin only) or only advised.
 import { type AgentAction, RISK_LABEL, signed } from "../api/stationOps";
 import { EvidenceBadge } from "./EvidenceBadge";
+import { InterventionClasses } from "./RecInterventions";
 import "./AgentActionLog.css";
 
 function Delta({ v }: { v: number }) {
@@ -29,7 +30,12 @@ export function AgentActionLog({
             <strong>{RISK_LABEL[a.risk.risk_type] ?? a.risk.risk_type.replace(/_/g, " ")}</strong>
             {a.kind && a.kind !== "plan" && <span className="outcome-pill">{a.kind === "goal" ? "chat goal" : a.kind}</span>}
             <EvidenceBadge category={a.risk.category} />
-            {a.applied ? (
+            {a.from_chat && <span className="outcome-pill">Asked in chat</span>}
+            {a.status === "on_floor" ? (
+              <span className="outcome-pill outcome-pill--advised" data-testid="on-floor-status">
+                Approved — waiting for the floor{a.floor_tasks?.length ? ` (${a.floor_tasks.join(", ")})` : ""}
+              </span>
+            ) : a.applied ? (
               <span className="outcome-pill outcome-pill--applied">Applied in twin</span>
             ) : a.status === "pending" ? (
               <span className="outcome-pill outcome-pill--advised">Awaiting approval</span>
@@ -42,6 +48,7 @@ export function AgentActionLog({
             ) : null}
           </div>
           <p className="action-log__summary">{a.risk.summary}</p>
+          {a.chosen_interventions && a.chosen_interventions.length > 0 && <InterventionClasses ivs={a.chosen_interventions} />}
           {a.evaluations.length > 0 && (
             <div className="table-scroll">
               <table className="action-log__table">

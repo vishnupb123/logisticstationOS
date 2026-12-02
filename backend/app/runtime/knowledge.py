@@ -49,7 +49,126 @@ SYNONYMS = {
     "gaylord": ["container", "gaylord"],
     "pallet": ["container", "pallet"],
     "vans": ["vsa", "grounded", "driver"],
+    "swipe": ["swipe", "finish", "departed", "carts", "wave"],
+    "stf": ["swipe", "finish", "departed"],
+    "smalls": ["smalls", "loaders", "flow", "balance", "mix"],
+    "loaders": ["loaders", "induct", "flow", "balance"],
+    "nc": ["non-conveyable", "flexi", "cage", "manual"],
+    "non-conveyable": ["non-conveyable", "flexi", "cage"],
+    "aisle": ["aisle", "hamper", "zone", "stower"],
+    "sequencing": ["sequencing", "route", "code", "induct", "end"],
 }
+
+#: How the station works (owner-described, 2026-11-18) — always in the corpus so
+#: the assistant can cite the rule behind a number.
+PROCESS_DOCS = [
+    (
+        "process:stf",
+        "Swipe to finish = departure",
+        "A route counts as departed only when its driver has scanned every cart of the route and "
+        "swiped to finish in the driver app. If the driver forgets, the route stays staged in the "
+        "system even if the van is loaded and gone; it changes to departed only at the swipe. A "
+        "swipe after the end of the route's wave (each wave is a 20-minute window) is a late "
+        "departure and counts against OTD.",
+    ),
+    (
+        "process:sequencing",
+        "Induct end, sequencing, pick & stage",
+        "Once induct is finished the supervisor requests sequencing: every package gets a driver "
+        "and a route code and the wave plan is built. When sequencing is done, pick & stage "
+        "starts and induct is blocked for the cycle. Stowers drain the buffer during sequencing.",
+    ),
+    (
+        "process:flow",
+        "Flow balance with the induct loaders",
+        "When the induct rate falls below the stow rate (stowers waiting, stow WIP falling), the "
+        "supervisor asks the induct loaders to load more smalls than mediums and OVs until stow "
+        "WIP is back in band, then returns to the regular mix. When induct runs ahead and "
+        "stowers cannot keep up, the loaders are asked to slow down, or one belt is stopped until "
+        "WIP is back on track; stopping a belt hurts the downstream processes.",
+    ),
+    (
+        "process:nc",
+        "Non-conveyables (NC)",
+        "Packages unsuitable for the belt (size, weight or item) are inducted manually on a flexi "
+        "belt in a separate area, placed in an NC cage, sorted by cluster and zone range (A1–A26, "
+        "B1–B34, B35–B68) and stowed manually.",
+    ),
+    (
+        "process:aisles",
+        "Aisles, hampers and stower assignments",
+        "An aisle has two stow sides with a path in between; two facing zones (for example B1 and "
+        "B2) share the aisle and its hamper. One stower is assigned three aisles, or at least two, "
+        "depending on volume and associates on the floor.",
+    ),
+    (
+        "process:fast_start",
+        "Induct fast start",
+        "After induct start each belt has 7 minutes to induct its first package; a belt that "
+        "misses it misses induct fast start.",
+    ),
+    (
+        "process:weather",
+        "Weather and linehauls",
+        "Weather updates and forecasts come from a synthetic weather model (moving rain bands, "
+        "wind, fog and gales over the region). Each inbound linehaul is checked against the "
+        "forecast along its remaining route at the time it expects to be there: rough or very "
+        "rough sea on a ferry crossing means possible delays or likely disruption to sailings, "
+        "strong wind and heavy rain slow road legs. The weather risk is a prediction from a "
+        "proposed heuristic; it never changes a trip's announced ETA. The Inbound Agent puts a "
+        "trip with weather risk on the watch list.",
+    ),
+    (
+        "process:action_policy",
+        "Who does what: agents, approvals and the floor",
+        "StationOS is a digital record of the station: stow WIP, induct rate and pick progress "
+        "are what associates physically do, so no button can change them. The agents send "
+        "driver and DSP messages and refresh the truckfile every hour on their own. Changes to "
+        "a plan or a system (VET/VTO, cycles, routes, rotation, tomorrow's shift plan) need a "
+        "person's approval. Physical changes (moving or swapping associates, loading more "
+        "smalls, slowing the loaders, stopping a belt, opening a spare line, sweeps) become "
+        "floor instructions: the record changes once a supervisor marks them done on the floor, "
+        "and 15 minutes later StationOS checks whether the expected effect showed in the data. "
+        "Asking the assistant to fix something gives a recommendation, never a change.",
+    ),
+    (
+        "process:calculators",
+        "TPH and pick & stage calculators",
+        "TPH is volume divided by total paid hours (all staff plus VET minus VTO); SPH divides "
+        "by direct associate hours; hours to bridge a TPH target is volume divided by the target "
+        "minus the hours. Each sort task needs its share of the volume divided by rate times "
+        "the sort window. Pick heads are routes times route cycle time divided by the pick "
+        "window, plus traffic controllers. A wave is at risk when staging heads times minutes "
+        "left is less than pick lists left times route cycle time.",
+    ),
+    (
+        "process:missing_parcels",
+        "Missing parcels and the bag locator",
+        "A parcel that drops into the aisle hamper is stow buffered until a stower scans it and "
+        "then the bag. A wrong bag scan is an FSAF and is re-scanned. A small parcel can slip "
+        "unscanned into the bag being stowed; after 60 minutes stow buffered it is missing. "
+        "StationOS ranks the bags it is most likely in from the parcels that dropped into the "
+        "hamper with it, so the most likely bags are searched first (a floor instruction).",
+    ),
+    (
+        "process:pm_shift",
+        "PM shift, yard trucks and GTDR",
+        "The PM shift has one associate with a supervisor and a manager. The associate does the "
+        "GTDR for every truck: arriving, the outside phase then the inside phase; leaving, the "
+        "inside phase then the outside phase. Then unloads tomorrow's linehauls that arrive "
+        "early, opens bags in locations emptied by pick and stage, refills bags, clears pallets "
+        "into the pallet trailer and cardboard into the compactor. Pallet trucks swap trailers "
+        "and skip trucks swap the compactor skip. Unfinished work is handed over.",
+    ),
+    (
+        "process:next_shift",
+        "Next-shift pack",
+        "When the final truckfile is published the whole plan runs at once: headcount and the "
+        "staffing options, VET and VTO, rotation and the three calculators for tomorrow. The "
+        "next-shift pack adds trucks to come, parcels already on the floor, the PM handover and "
+        "the risks with their mitigations; it downloads as a PDF.",
+    ),
+]
 
 
 def tokens(text: str) -> list[str]:
@@ -288,6 +407,37 @@ def build_corpus(tw: StationOpsTwin, loop) -> list[Doc]:  # noqa: C901
                 clock=s["clock"],
             )
         )
+    for pid, title, text in PROCESS_DOCS:
+        add(Doc(id=pid, kind="process", title=title, text=text))
+    for f in tw.flow_actions:
+        add(
+            Doc(
+                id=f"flow:{f['clock']}:{f['action']}",
+                kind="flow",
+                title=f"Flow balance: {f['action'].replace('_', ' ')}",
+                text=f"Flow balance loaders {f['action'].replace('_', ' ')} {f['detail']} stow WIP "
+                f"{f['wip']} min",
+                clock=f["clock"],
+            )
+        )
+    for r in tw.routes:
+        if r.left_at is not None and (r.swipe_pending or r.departed_at - r.left_at > 60):
+            add(
+                Doc(
+                    id=f"stf:{r.route_id}",
+                    kind="route",
+                    title=f"{r.route_id} swipe to finish",
+                    text=f"{r.route_id} van left the yard {clock(r.left_at / 60)} with every cart "
+                    "scanned; swipe to finish "
+                    + (
+                        "still pending (route staged)"
+                        if r.swipe_pending
+                        else f"at {clock(r.departed_at / 60)}"
+                    )
+                    + f"; wave ends {clock(r.planned_depart / 60)}",
+                    clock=clock(r.left_at / 60),
+                )
+            )
     for e in list(tw.events)[-200:]:
         add(
             Doc(

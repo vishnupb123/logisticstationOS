@@ -43,7 +43,12 @@ const ICON = {
   doc: "M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h7",
   rotate: "M20 11a8 8 0 0 0-14.7-4.3L3 9M3 4v5h5M4 13a8 8 0 0 0 14.7 4.3L21 15M21 20v-5h-5",
   sliders: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4",
+  calc: "M6 3h12v18H6zM9 7h6M9 11h.01M12 11h.01M15 11h.01M9 14h.01M12 14h.01M15 14h.01M9 17h.01M12 17h.01M15 17h.01",
+  gauge: "M4 18a8 8 0 1 1 16 0M12 18l4-6",
   moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
+  yard: "M3 20h18M5 20V9l7-5 7 5v11M9 20v-5h6v5",
+  search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM21 21l-5-5",
+  sunrise: "M3 18h18M7 18a5 5 0 0 1 10 0M12 4v4M5 10l1.5 1.5M19 10l-1.5 1.5M9 7l3-3 3 3",
 };
 
 const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
@@ -67,6 +72,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { to: "/induct", label: "Sort Overview", icon: ICON.flow },
       { to: "/stow", label: "Stow & Buffers", icon: ICON.box },
       { to: "/problem-solve", label: "Problem Solve", icon: ICON.wrench },
+      { to: "/missing-parcels", label: "Missing parcels", icon: ICON.search },
     ],
   },
   {
@@ -87,6 +93,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     title: "After dispatch",
     items: [
       { to: "/closeout", label: "Close-out & Tomorrow", icon: ICON.moon },
+      { to: "/pm-shift", label: "PM shift & yard", icon: ICON.yard },
       { to: "/report", label: "Shift report", icon: ICON.doc },
     ],
   },
@@ -94,7 +101,10 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     title: "People",
     items: [
       { to: "/associates", label: "Associates", icon: ICON.users },
+      { to: "/associates/performance", label: "Associate performance", icon: ICON.gauge },
       { to: "/labor", label: "Shift Plan", icon: ICON.calendar },
+      { to: "/next-shift", label: "Next shift", icon: ICON.sunrise },
+      { to: "/calculators", label: "Calculators", icon: ICON.calc },
       { to: "/rotation", label: "Shift rotation", icon: ICON.rotate },
     ],
   },
@@ -167,7 +177,7 @@ function HealthIndicator() {
       <span className="health__dot" aria-hidden />
       <span>{health.error ? "Backend unreachable" : label}</span>
       {Object.entries(deps).map(([name, state]) => (
-        <span key={name} className={`health__dep health__dep--${state === "ok" ? "ok" : "down"}`}>
+        <span key={name} className={`health__dep health__dep--${state === "ok" || state === "not_used" ? "ok" : "down"}`}>
           {name}
         </span>
       ))}
@@ -262,7 +272,7 @@ export function Layout({ children }: { children: ReactNode }) {
                 <NavLink
                   key={item.to}
                   to={item.to}
-                  end={item.to === "/"}
+                  end={item.to === "/" || item.to === "/associates"}
                   onClick={() => setNavOpen(false)}
                   className={({ isActive }) =>
                     "layout__nav-link" + (isActive ? " layout__nav-link--active" : "")
@@ -289,7 +299,7 @@ export function Layout({ children }: { children: ReactNode }) {
             ☰
           </button>
           <div className="topbar__env">
-            <span className="topbar__env-pill">LOCAL · DEV</span>
+            <span className="topbar__env-pill">{import.meta.env.VITE_ENV_LABEL ?? "LOCAL · DEV"}</span>
           </div>
           <HealthIndicator />
           <div className="topbar__spacer" />

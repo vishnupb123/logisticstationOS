@@ -122,6 +122,31 @@ SPECS: dict[str, dict] = {
         "formula": "Packages sidelined at induct as wrong station / wrong carrier: pending PS → "
         "pending stow (to the sort-centre-bound container) → resolved.",
     },
+    # --- owner-described processes (2026-11-18 conversation) -----------------------
+    "induct_fast_start": {
+        "label": "Induct fast start",
+        "unit": "ratio",
+        "status": D,
+        "formula": "Belts that inducted their first package within the fast-start window (7 min "
+        "after induct start) ÷ belts running at induct start. Owner-described, 2026-11-18.",
+    },
+    "aisles_per_stower": {
+        "label": "Aisles per stower",
+        "unit": "count",
+        "status": D,
+        "formula": "Active aisles ÷ stowers on the floor. Two facing sort zones share one aisle "
+        "and hamper; one stower covers three aisles, or at least two, depending on volume and "
+        "associates on the floor. Owner-described, 2026-11-18.",
+    },
+    "flow_balance": {
+        "label": "Flow balance (induct ÷ stow)",
+        "unit": "ratio",
+        "status": P,
+        "formula": "Induct FPH ÷ Stow FPH (rolling 10 min). Below 1 with Stow WIP under the lower "
+        "threshold: stowers are starved — loaders load more smalls until WIP is back. Above 1 "
+        "with WIP over the upper threshold: stow can't keep up — loaders slow down, or a belt "
+        "is stopped as a last resort (owner-described levers; the 1.0 pivot is proposed).",
+    },
     # --- observed on screens (semantics inferred) ---------------------------------
     "fsaf_dpmo": {
         "label": "FSAF DPMO",
@@ -163,7 +188,8 @@ def compute(tw: StationOpsTwin) -> dict[str, dict]:  # noqa: C901
     c, st = tw.config, tw.config.settings
     now_min = tw.now_minute
     k = tw.counters
-    sort_end = tw.cutoff / 60
+    # sort ends when induct finishes and sequencing is requested
+    sort_end = tw.induct_end / 60
     out: dict[str, dict] = {}
 
     belt_left = tw.belt_run_minutes(now_min, sort_end)
@@ -187,6 +213,10 @@ def compute(tw: StationOpsTwin) -> dict[str, dict]:  # noqa: C901
         "value": round(fph),
         "target": round(target) if target is not None else None,
         "inputs": {
+            # observed label: induct running materially under the dynamic target
+            "completion_risk": bool(
+                target and remaining > 0 and not tw.in_break() and fph < 0.9 * target
+            ),
             "window_minutes": st.induct_fph_window_minutes,
             "inducted_in_window": tw.rate_window(tw._inducted_times, st.induct_fph_window_minutes),
             "volume_remaining": remaining,
@@ -229,7 +259,46 @@ def compute(tw: StationOpsTwin) -> dict[str, dict]:  # noqa: C901
     out["inc"] = {
         "value": inc,
         "target": None,
-        "inputs": {"stow_buffered": tw.n_buffered, "pending_stow": len(tw.stow_q)},
+        "inputs": {
+            "stow_buffered": tw.n_buffered,
+            "pending_stow": len(tw.stow_q),
+            "nc_cage": len(tw.nc_stow_q),
+        },
+    }
+    fs = tw.fast_start()
+    out["induct_fast_start"] = {
+        "value": fs["value"],
+        "target": c.targets.induct_fast_start,
+        "inputs": {
+            "window_minutes": st.fast_start_minutes,
+            "met": fs["met"],
+            "lines": fs["total"],
+            "by_line": fs["lines"],
+        },
+    }
+    aps = tw.aisles_per_stower()
+    lo, hi = c.stow.aisles_per_stower
+    out["aisles_per_stower"] = {
+        "value": round(aps, 1) if aps is not None else None,
+        "target": lo,
+        "target_max": hi,
+        "inputs": {
+            "active_aisles": len(tw.active_aisles()),
+            "stowers": len(tw.stow_assignment),
+            "rule": f"{hi} aisles per stower, at least {lo}",
+        },
+    }
+    out["flow_balance"] = {
+        "value": round(fph / sfph, 2) if sfph > 0 else None,
+        "target": 1.0,
+        "inputs": {
+            "induct_fph": round(fph),
+            "stow_fph": round(sfph),
+            "stow_wip": None if wip is None else round(wip, 1),
+            "induct_mix": tw.induct_mix,
+            "loader_pace": tw.induct_pace,
+            "actions": tw.flow_actions[-10:],
+        },
     }
 
     lines = sorted(set(tw.line_stats) | set(tw.gap_lost_s) | set(range(1, tw.total_lines() + 1)))

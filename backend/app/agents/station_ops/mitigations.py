@@ -18,11 +18,22 @@ decisions (app/security/policy_engine.py).
 
 from pydantic import BaseModel
 
+from app.simulation.station_ops import associates as people
+from app.simulation.station_ops.action_policy import AUTO_KINDS, floor_lag
 from app.simulation.station_ops.model import (
     MAX_CUTOFF_EXTENSION_MINUTES,
     Intervention,
     StationOpsTwin,
 )
+
+#: What the agents do on their own in *every* mode (owner decisions 2026-11-18
+#: and 2026-12-01, ADR-0009 amendment): driver / DSP messages and StationOS's own
+#: data upkeep (hourly truckfile refresh, linehaul watch list) — nothing is lost
+#: if they are wrong. Still logged, audited and shown. Anything that moves
+#: people, spends labour hours or changes a plan needs approval, and physical
+#: (floor) actions only change the record once done on the floor
+#: (app/simulation/station_ops/action_policy.py).
+AUTONOMOUS_KINDS: frozenset[str] = AUTO_KINDS
 
 LEVER_LIMITS: dict[str, float] = {
     "add_stowers": 6,
@@ -59,6 +70,16 @@ LEVER_LIMITS: dict[str, float] = {
     "post_opportunity": 12,
     "close_window": 1,
     "rerun_rotation": 1,
+    # v2.4: search the likely bags for a missing parcel
+    "search_bags": 1,
+    # v2.1 flow balance
+    "induct_mix": 1,
+    "pace_induct": 1,
+    "pause_belt": 30,
+    # v2.3
+    "swap_associates": 1,
+    "refresh_truckfile": 1,
+    "approve_plan": 1,
 }
 
 # (kind, amount, params) — a candidate is a list of these applied together.
@@ -90,6 +111,19 @@ _C = {
         [("extend_cutoff", 15, {}), ("add_stowers", 2, {})],
     ],
     "stow_wip_above_band": [
+        [("add_stowers", 2, {})],
+        [("add_stowers", 4, {})],
+        [("move_associates", 1, {"from_role": "problem_solve", "to_role": "stow"})],
+        # owner-described: slow the loaders, or stop a belt as the last resort
+        [("pace_induct", 1, {"target": "slow"})],
+        [("pace_induct", 1, {"target": "slow"}), ("add_stowers", 2, {})],
+        [("pause_belt", 15, {"target": "2"})],
+    ],
+    "late_trailer_after_cut": [
+        [("force_induct", 30, {})],
+        [("force_induct", 15, {})],
+    ],
+    "stow_coverage_gap": [
         [("add_stowers", 2, {})],
         [("add_stowers", 4, {})],
         [("move_associates", 1, {"from_role": "problem_solve", "to_role": "stow"})],
@@ -159,6 +193,11 @@ ADVISORY: dict[str, str] = {
         "Decide whether to extend the sign-up window or accept the submissions now; post a new "
         "opportunity for the remaining headcount if the frame is still short."
     ),
+    "induct_fast_start_missed": (
+        "Check the late belt's set-up (power-up, jam clear, loader in position, first container "
+        "at the belt) before induct start; stage the first containers at each belt the night "
+        "before so every belt inducts within the fast-start window."
+    ),
     "scan_compliance_below_target": (
         "Inspect the induct scanner tunnel and label quality on the worst line and stage a "
         "dedicated problem-solve associate to shorten the no-read rework loop."
@@ -166,13 +205,18 @@ ADVISORY: dict[str, str] = {
 }
 
 _LABELS = {
+    "search_bags": "Search {t} for a missing parcel",
     "extend_cutoff": "Extend pick start +{a:.0f} min",
     "add_stowers": "VET {a:.0f} stowers",
     "add_pickers": "VET {a:.0f} pickers",
     "open_induct_line": "Open spare induct line",
     "priority_late_linehauls": "Prioritise late linehauls (yard + induct)",
     "move_associates": "Move {a:.0f} {from_role}→{to_role}",
-    "force_induct": "Force induct {a:.0f} min after pick start",
+    "force_induct": "Force induct {a:.0f} min past induct end",
+    "pace_induct": "Ask induct loaders to slow down",
+    "pause_belt": "Stop belt L{t} for {a:.0f} min",
+    "induct_mix": "Ask loaders to load more smalls",
+    "swap_associates": "Swap {out} ({uph_out}/h on {line}) with {inn} ({uph_in}/h usually)",
 }
 
 
@@ -194,29 +238,74 @@ def labor_hours(twin: StationOpsTwin, kind: str, amount: float) -> float:
 
 
 def _label(kind: str, amount: float, params: dict) -> str:
-    return _LABELS[kind].format(
+    text = _LABELS[kind].format(
         a=amount,
+        t=params.get("target", ""),
         from_role=params.get("from_role", "").replace("_", " "),
         to_role=params.get("to_role", "").replace("_", " "),
+        out=params.get("out", ""),
+        inn=params.get("in", ""),
+        uph_out=params.get("uph_out", ""),
+        uph_in=params.get("uph_in", ""),
+        line=params.get("line", ""),
     )
+    if kind == "move_associates" and params.get("who"):
+        text += f" ({', '.join(params['who'])})"
+    return text
+
+
+def _people_specs(risk_type: str, twin: StationOpsTwin) -> list[list[Spec]]:
+    """Named-person options (v2.3, owner-described): when stowers outpace the
+    loaders, swap the slowest loader with someone on shift who loaded faster in
+    previous shifts."""
+    if risk_type not in ("stow_wip_below_band", "induct_below_dynamic_target"):
+        return []
+    slow = people.slowest_inductor(twin)
+    if not slow:
+        return []
+    rep = people.best_replacement(twin, slow)
+    if not rep:
+        return []
+    return [
+        [
+            (
+                "swap_associates",
+                1,
+                {
+                    "out": slow["login"],
+                    "in": rep["login"],
+                    "line": slow["line"],
+                    "uph_out": slow["uph"],
+                    "uph_in": rep["hist_uph"],
+                    "in_role": rep["role"],
+                },
+            )
+        ]
+    ]
 
 
 def candidates_for(risk_type: str, twin: StationOpsTwin, *, source: str) -> list[Candidate]:
     out = []
-    for spec in _C.get(risk_type, []):
+    for spec in [*_C.get(risk_type, []), *_people_specs(risk_type, twin)]:
         ivs = []
+        named = []
         for kind, amount, params in spec:
-            target = params.get("to_role") if kind == "move_associates" else None
+            if kind == "move_associates":
+                params = {**params, "who": people.who_moves(twin, int(amount), params["from_role"])}
+            named.append((kind, amount, params))
+            target = params.get("to_role") if kind == "move_associates" else params.get("target")
             ivs.append(
                 Intervention(
                     kind=kind,
                     amount=amount,
-                    at_minute=twin.now_minute,
+                    # physical actions take effect once people have done them
+                    at_minute=twin.now_minute + floor_lag(kind),
                     target=target,
                     params=params,
                     source=source,
                 )
             )
+        spec = named
         flex = int(sum(a for k, a, _ in spec if k in ("add_stowers", "add_pickers")))
         out.append(
             Candidate(
@@ -269,7 +358,24 @@ def reflexes_for(risk, twin: StationOpsTwin, *, source: str) -> list[Interventio
             )
         )
     elif risk.risk_type == "pending_swipe":
-        out.append(Intervention(kind="notify_swipe_finish", at_minute=now, source=source))
+        for rid in ev.get("routes", []):
+            if rid not in ev.get("reminded", []):
+                out.append(
+                    Intervention(
+                        kind="notify_swipe_finish", target=rid, at_minute=now, source=source
+                    )
+                )
+    elif risk.risk_type == "induct_behind_stow":
+        out.append(Intervention(kind="induct_mix", target="smalls", at_minute=now, source=source))
+    elif risk.risk_type == "flow_balance_restored":
+        if "induct_mix" in ev.get("restore", []):
+            out.append(
+                Intervention(kind="induct_mix", target="regular", at_minute=now, source=source)
+            )
+        if "pace_induct" in ev.get("restore", []):
+            out.append(
+                Intervention(kind="pace_induct", target="normal", at_minute=now, source=source)
+            )
     elif risk.risk_type == "routes_at_risk":
         for rid in ev.get("routes", [])[:6]:
             r = twin.route_by_id(rid)
@@ -359,6 +465,12 @@ def reflexes_for(risk, twin: StationOpsTwin, *, source: str) -> list[Interventio
                 source=source,
             )
         )
+    elif risk.risk_type == "linehaul_weather_risk":
+        for tid in risk.evidence.get("trips", []):
+            if tid not in twin.watch:
+                out.append(
+                    Intervention(kind="watch_trip", target=tid, at_minute=now, source=source)
+                )
     elif risk.risk_type == "ferry_check_due":
         out.append(Intervention(kind="check_ferry", at_minute=now, source=source))
     elif risk.risk_type == "gtdr_open":

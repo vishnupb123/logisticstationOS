@@ -4,10 +4,17 @@ driver-level SimPy model of one operating day (ADR-0011/0012).
 Flow: linehauls (true vs. revealed ferry delay) -> yard -> dock door / unload
 sequence -> induct lines (scan defects -> problem solve) -> high-value cage
 (custody scans) or sort -> stow into aisle bays (overflow -> jackpot) ->
-cycle pick start (induct blocked, un-stowed volume rolls over; stowers and
-inductors convert to pickers) -> picklists by priority -> carts -> staging
--> DSP driver check-in -> load -> depart -> stop-by-stop delivery attempts
--> return, swipe-to-finish, RTS.
+induct end (supervisor requests sequencing: every package gets a driver and
+route code, induct blocked, un-stowed volume rolls over; stowers drain the
+buffer) -> pick & stage start -> picklists by priority -> carts -> staging
+-> DSP driver check-in -> load -> scan every cart -> swipe to finish (the
+route counts as departed only then; late if after its wave ends) ->
+stop-by-stop delivery attempts -> return, RTS.
+
+Floor layout: sort zones A1–A26 and B1–B68 (B as two parallel sides); two
+facing zones share an aisle and its hamper; each stower is assigned 2–3
+aisles. Non-conveyables go through the NC flexi belt, the NC cage (by cluster
+and zone range) and manual stow.
 
 Associates are individual workers with a role, skill and live task, so
 labor can be rebalanced mid-shift. Every lever and every disruption is an
@@ -84,7 +91,24 @@ ActionKind = Literal[
     "post_opportunity",
     "close_window",
     "rerun_rotation",
+    # v2.1 flow balance (owner-described): load more smalls / slow the loaders /
+    # stop a belt until stow WIP is back in band.
+    "induct_mix",
+    "pace_induct",
+    "pause_belt",
+    # v2.3 (action policy): swap a slow associate with a faster one on shift, the
+    # agents' hourly truckfile refresh, and a person's approval of tomorrow's plan
+    "swap_associates",
+    "refresh_truckfile",
+    "approve_plan",
+    # v2.4: search the most likely bags for a missing (stow-buffered) parcel
+    "search_bags",
 ]
+
+SIZES = ("EXTRA_SMALL", "SMALL", "MEDIUM", "LARGE", "HEAVY_BULKY_NON_CON")
+SMALL_SIZES = ("EXTRA_SMALL", "SMALL")
+#: Line number of the NC (non-conveyable) flexi belt.
+NC_LINE = 99
 
 
 def _u(*keys) -> float:
@@ -128,6 +152,7 @@ class _Pkg:
     induct_mult: float
     stow_mult: float
     carryover: bool = False
+    size: str = "MEDIUM"
     status: str = "pending_receive"
     problem: str | None = None
     reworked: bool = False
@@ -166,6 +191,14 @@ class _Pkg:
     inducted_by: str | None = None
     stowed_by: str | None = None
     approval_at: float | None = None
+    # --- v2.4 -----------------------------------------------------------------------
+    #: When the parcel dropped into its aisle hamper (stow buffered).
+    hamper_at: float | None = None
+    #: Ground truth (twin only): slipped unscanned into this route's bag.
+    lost_route: int | None = None
+    lost_bag: str | None = None
+    #: The bag it was stowed into ("<zone slot>/<bag no.>").
+    bag: str | None = None
 
 
 @dataclass
@@ -217,6 +250,17 @@ class _Route:
     dsp: str
     angle: float
     radius_km: float
+    #: Sort zone slot, e.g. "B19-3C" (zone face B19, level 3, bay C).
+    zone: str = ""
+    #: Wave window start (stage-by); planned_depart is the wave end.
+    wave_start: float = 0.0
+    #: Physically drove off the yard (all carts scanned, van loaded).
+    left_at: float | None = None
+    #: Carts scanned by the driver before swipe to finish.
+    carts_scanned: int = 0
+    #: Left without swiping to finish (route still "staged" in the system).
+    swipe_pending: bool = False
+    swipe_reminded_at: float | None = None
     packages: list[int] = field(default_factory=list)
     priority: int = 0
     sidelined: bool = False
@@ -270,8 +314,12 @@ class _Driver:
     arrived_at: float | None = None
     departed_at: float | None = None
     return_at: float | None = None
+    #: Swipe to finish — the moment the route counts as departed.
     swiped_at: float | None = None
     swipe_notified: bool = False
+    #: Pre-drawn: if they forget, how long until they are chased and swipe.
+    swipe_chase_s: float = 1800.0
+    swipe_event: object = None
     extra_travel_s: float = 0.0
     early_s: float = 0.0
     wake: object = None
@@ -348,6 +396,68 @@ class _Queue:
             ev.succeed(self.hi.popleft() if self.hi else self.lo.popleft())
 
 
+class _StowQueue:
+    """Packages waiting in each aisle's shared hamper. A stower takes from the
+    aisles assigned to them (oldest hamper item first); `fallback` aisles are
+    tried only when their own are empty (helping a neighbour)."""
+
+    def __init__(self, env: simpy.Environment, aisles: list[str]):
+        self.env = env
+        self.q: dict[str, deque] = {a: deque() for a in aisles}
+        self.n = 0
+        self._waiters: list = []
+
+    def __len__(self) -> int:
+        return self.n
+
+    def aisle_len(self, aisle: str) -> int:
+        return len(self.q.get(aisle, ()))
+
+    def items(self):
+        return [i for q in self.q.values() for _, i in q]
+
+    def put(self, idx: int, aisle: str) -> None:
+        self.q.setdefault(aisle, deque()).append((self.env.now, idx))
+        self.n += 1
+        self._dispatch()
+
+    def get(self, aisles: list[str], fallback: list[str] | None = None) -> simpy.Event:
+        ev = self.env.event()
+        self._waiters.append((ev, tuple(aisles), tuple(fallback or ())))
+        self._dispatch()
+        return ev
+
+    def cancel(self, ev: simpy.Event) -> None:
+        self._waiters = [w for w in self._waiters if w[0] is not ev]
+
+    def _take(self, aisles) -> tuple | None:
+        best = None
+        for a in aisles:
+            q = self.q.get(a)
+            if q and (best is None or q[0][0] < self.q[best][0][0]):
+                best = a
+        if best is None:
+            return None
+        self.n -= 1
+        return self.q[best].popleft()[1], best
+
+    def _dispatch(self) -> None:
+        if not self.n:
+            return
+        keep = []
+        for ev, own, fb in self._waiters:
+            if ev.triggered:
+                continue
+            got = self._take(own) if self.n else None
+            if got is None and fb and self.n:
+                got = self._take(fb)
+            if got is None:
+                keep.append((ev, own, fb))
+            else:
+                ev.succeed(got)
+        self._waiters = keep
+
+
 def clock(minute: float) -> str:
     m = int(round(minute))
     day, m = divmod(m, 1440)
@@ -374,10 +484,16 @@ class StationOpsTwin:
         self.env = simpy.Environment()
         c = config
 
+        #: Pick & stage start (the cycle banner: induct blocked from here on).
         self.cutoff = c.cycle.pick_start_minute * 60
+        #: Induct end: the supervisor requests sequencing; induct closes for the cycle.
+        self.induct_end = c.induct_end_minute * 60
         self.cutoff_extension_minutes = 0.0
         self.priority_late = False
         self.pick_started = False
+        self.induct_closed = False
+        self.sequencing_requested_at: float | None = None
+        self.sequenced_at: float | None = None
         self.departures_done = False
         self.day_complete = False
         self.applied: list[dict] = []
@@ -431,9 +547,29 @@ class StationOpsTwin:
         self.wip_intervals: list[dict] = []
         self.watch: set[str] = set()
         self.approve_fast = False
+        # --- v2.1 state ------------------------------------------------------------
+        #: Flow balance: "regular" | "smalls" (load more smalls than mediums/OVs).
+        self.induct_mix = "regular"
+        #: Loader pace multiplier (1.0 normal; < 1 = loaders asked to slow down).
+        self.induct_pace = 1.0
+        self.flow_actions: list[dict] = []
+        #: line -> first induct scan time (induct fast start).
+        self.line_first_scan: dict[int, float] = {}
+        self.line_started: set[int] = set()
+        self.paused_minutes: Counter = Counter()
+        self._stow_assign_key: tuple = ()
+        self.stow_assignment: dict[str, list[str]] = {}
         from app.simulation.station_ops.work_items import WorkItemStore
 
         self.work_items = WorkItemStore(self)
+        from app.simulation.station_ops.floor_tasks import FloorTasks
+
+        #: v2.3: physical actions wait here until they are done on the floor
+        self.floor_tasks = FloorTasks(self)
+        from app.simulation.station_ops.dwell import Dwell
+
+        #: v2.4: stow-buffered dwell → missing parcels and the bag locator
+        self.dwell = Dwell(self)
 
         self._build_routes()
         self._build_packages()
@@ -444,10 +580,13 @@ class StationOpsTwin:
         self._build_containers()
         self.trips = [_Trip(i) for i in range(len(c.linehauls))]
         self.aisle_level: Counter = Counter()
+        #: v2.4: parcels stowed per route (which of its bags is filling)
+        self.route_stowed: Counter = Counter()
         self.aisle_capacity = self._aisle_capacity()
 
         self.induct_q = _Queue(self.env)
-        self.stow_q = _Queue(self.env)
+        self.stow_q = _StowQueue(self.env, self.aisles)
+        self.nc_stow_q = _Queue(self.env)
         self.problem_q = _Queue(self.env)
         self.hv_q = _Queue(self.env)
         self.noncon_q = _Queue(self.env)
@@ -470,6 +609,11 @@ class StationOpsTwin:
         from app.simulation.station_ops.closeout import Closeout
 
         self.closeout = Closeout(self)
+        from app.simulation.station_ops.pm_shift import PmShift
+
+        #: v2.4: the PM associate, the yard trucks and the two-phase GTDR
+        self.pm = PmShift(self)
+        self.env.process(self.pm.run())
         for p in self._carryover_ids:
             self.env.process(self._carryover_arrival(p))
         for item in c.carried_work_items:
@@ -481,25 +625,71 @@ class StationOpsTwin:
 
     # --- construction -------------------------------------------------------
 
+    def _build_layout(self, n_routes: int) -> list[str]:
+        """Sort zones and aisles. Zones per cluster come from the site layout
+        (A1–A26, B1–B68); two facing zones share an aisle (A1+A2 …). The day's
+        routes occupy the front of each side (about two route slots per zone);
+        returns the zones in use, in floor order."""
+        s = self.config.sort
+        sides: list[tuple[str, int, int]] = []  # (cluster, first zone, last zone)
+        for cl in s.clusters:
+            n = s.zones_per_cluster.get(cl, 20)
+            if n > s.side_split_zones:
+                sides += [(cl, 1, n // 2), (cl, n // 2 + 1, n)]
+            else:
+                sides.append((cl, 1, n))
+        total = sum(b - a + 1 for _, a, b in sides)
+        want = min(total, max(2 * len(sides), math.ceil(n_routes / 2)))
+        self.zone_side: dict[str, str] = {}
+        self.zone_aisle: dict[str, str] = {}
+        self.aisle_side: dict[str, str] = {}
+        self.aisles = []
+        used: list[str] = []
+        for cl, a, b in sides:
+            span = b - a + 1
+            k = max(2, round(want * span / total))
+            k = min(span, k + (k % 2))  # whole aisles
+            label = f"{cl}{a}–{cl}{b}"
+            for z in range(a, b + 1, 2):
+                pair = [f"{cl}{z}"] + ([f"{cl}{z + 1}"] if z + 1 <= b else [])
+                aisle = "-".join(pair)
+                self.aisles.append(aisle)
+                self.aisle_side[aisle] = label
+                for zone in pair:
+                    self.zone_aisle[zone] = aisle
+                    self.zone_side[zone] = label
+            used += [f"{cl}{z}" for z in range(a, a + k)]
+        return used
+
     def _build_routes(self) -> None:
         c, o = self.config, self.config.outbound
         rng = random.Random(f"routes:{c.seed}")
         waves = o.wave_stage_by_minutes
-        self.aisles = [
-            f"{cl}{i + 1:02d}" for cl in c.sort.clusters for i in range(c.sort.aisles_per_cluster)
-        ]
+        zones = self._build_layout(o.routes)
         self.routes: list[_Route] = []
         dsps = [d.code for d in c.dispatch.dsps]
+        n_w = max(1, len(waves))
+        per_wave = Counter(i * n_w // o.routes for i in range(o.routes))
+        rank: Counter = Counter()
         for i in range(o.routes):
             w = i * len(waves) // o.routes
-            aisle = self.aisles[i % len(self.aisles)]
+            # spread each wave across the floor: wave w's j-th route sits at
+            # floor position j * waves + w
+            j = rank[w]
+            rank[w] += 1
+            pos = min(o.routes - 1, j * n_w + w) if per_wave[w] else i
+            zone = zones[pos * len(zones) // o.routes]
+            slot = f"{zone}-{1 + (pos % 4)}{'ABCDEFGH'[(pos // 4) % 8]}"
+            aisle = self.zone_aisle[zone]
             depart = (waves[w] + o.depart_after_stage_by_minutes) * 60
             self.routes.append(
                 _Route(
                     idx=i,
                     route_id=f"R-{i + 1:03d}",
-                    cluster=aisle[0],
+                    cluster=zone[0],
                     aisle=aisle,
+                    zone=slot,
+                    wave_start=waves[w] * 60,
                     wave=w,
                     original_wave=w,
                     stage_by=waves[w] * 60,
@@ -540,6 +730,18 @@ class StationOpsTwin:
         key = (self.config.seed, pkg.tracking_id)
         ic, sc = self.config.induct, self.config.stow
         pkg.conveyable = _u("conv", *key) < ic.conveyable_share
+        sz = self.config.sizes
+        if not pkg.conveyable:
+            pkg.size = "HEAVY_BULKY_NON_CON"
+        else:
+            u, acc = _u("size", *key) * sum(sz.shares.values()), 0.0
+            for name, share in sz.shares.items():
+                acc += share
+                pkg.size = name
+                if u < acc:
+                    break
+        pkg.induct_mult *= sz.induct_mult.get(pkg.size, 1.0)
+        pkg.stow_mult *= sz.stow_mult.get(pkg.size, 1.0)
         pkg.missed_induct = _u("missed", *key) < ic.missed_induct_rate
         pkg.stower_err = _u("stower", *key) < sc.stower_error_rate
         pkg.spot_u = _u("spot", *key)
@@ -620,10 +822,65 @@ class StationOpsTwin:
 
     def line_rate(self, line: int) -> float:
         ic = self.config.induct
+        if line == NC_LINE:
+            return ic.noncon_rate_pph
         return ic.automated_rate_pph if self.is_automated(line) else ic.rate_pph_per_line
 
     def line_name(self, line: int) -> str:
+        if line == NC_LINE:
+            return "NC1"
         return f"AUTO-{line}" if self.is_automated(line) else f"L{line}"
+
+    def induct_lines(self) -> list[int]:
+        """Belts running at induct start (fast start applies to these)."""
+        lines = list(range(1, self.config.induct.lines + 1))
+        if self.config.labor.nc_inductors:
+            lines.append(NC_LINE)
+        return lines
+
+    def _setup_s(self, line: int) -> float:
+        """Pre-drawn belt set-up time at induct start (proposed range); a slow
+        start overruns the fast-start window."""
+        ic, st = self.config.induct, self.config.settings
+        u = _u("fs", self.config.seed, line)
+        if _u("fs-slow", self.config.seed, line) < ic.fast_start_slow_rate:
+            return (st.fast_start_minutes + 1 + 8 * u) * 60
+        lo, hi = ic.fast_start_setup_minutes
+        return (lo + (hi - lo) * u) * 60
+
+    def fast_start(self) -> dict:
+        """Induct fast start (owner-described): each line must induct its first
+        package within the fast-start window after induct start."""
+        start = self.config.induct.start_minute * 60
+        win = self.config.settings.fast_start_minutes * 60
+        if self.env.now < start:
+            return {"lines": [], "met": 0, "total": 0, "value": None}
+        rows = []
+        for ln in self.induct_lines():
+            first = self.line_first_scan.get(ln)
+            due = start + win
+            if first is None and self.env.now < due:
+                status = "pending"
+            elif first is not None and first <= due:
+                status = "met"
+            else:
+                status = "missed"
+            rows.append(
+                {
+                    "line": self.line_name(ln),
+                    "first_scan": clock(first / 60) if first is not None else None,
+                    "minutes_after_start": round((first - start) / 60, 1) if first else None,
+                    "status": status,
+                }
+            )
+        decided = [r for r in rows if r["status"] != "pending"]
+        met = sum(1 for r in decided if r["status"] == "met")
+        return {
+            "lines": rows,
+            "met": met,
+            "total": len(decided),
+            "value": met / len(decided) if decided else None,
+        }
 
     def _build_packages(self) -> None:
         c = self.config
@@ -652,6 +909,8 @@ class StationOpsTwin:
             [("induct", start)] * c.induct.lines
             + [("stow", start)] * c.stow.stowers
             + [("problem_solve", start)] * lab.problem_solvers
+            + [("nc_induct", start)] * lab.nc_inductors
+            + [("nc_stow", start)] * lab.nc_stowers
             + [("high_value", start)] * lab.high_value_associates
             + [("pick", self.cutoff - 15 * 60)] * lab.dedicated_pickers
         )
@@ -670,6 +929,8 @@ class StationOpsTwin:
             if role == "induct":
                 a.line = a.home_line = line
                 line += 1
+            elif role == "nc_induct":
+                a.line = a.home_line = NC_LINE
             self.assocs.append(a)
         # an absent inductor's line is covered by a present stower
         for a in self.assocs:
@@ -679,6 +940,11 @@ class StationOpsTwin:
                     sub.role, sub.home_role, sub.line = "induct", "induct", a.line
                     sub.home_line = a.line
                 a.line = None
+        # an absent NC stower is covered by a present stower (NC cage must be worked)
+        if lab.nc_stowers and not any(a.role == "nc_stow" and a.present for a in self.assocs):
+            sub = next((b for b in self.assocs if b.role == "stow" and b.present), None)
+            if sub:
+                sub.role = sub.home_role = "nc_stow"
         self._flex_rng = random.Random(f"flex:{c.seed}")
 
     def _build_drivers(self) -> None:
@@ -706,6 +972,8 @@ class StationOpsTwin:
                 no_show=rng.random() < 0.012,
                 forget_swipe=rng.random() < d.swipe_forget_rate,
             )
+            lo, hi = d.swipe_chase_minutes
+            drv.swipe_chase_s = (lo + (hi - lo) * _u("chase", c.driver_seed or c.seed, r.idx)) * 60
             self._draw_vsa(drv, vrng)
             for key, value in c.driver_overrides.get(r.idx, {}).items():
                 setattr(drv, key, value)
@@ -953,11 +1221,26 @@ class StationOpsTwin:
         self.counters["arrived"] += 1
         if not pkg.manifested:
             self.counters["unmanifested_arrived"] += 1
-        if self.pick_started and not self._forcing():
+        if self.induct_closed and not self._forcing():
             pkg.status = "next_cycle" if self._next_cycle_open() else "rolled_over"
             return
         pkg.status = "pending_induct"
-        self.induct_q.put(idx, hi=hi)
+        self._queue_induct(idx, hi=hi)
+
+    def _queue_induct(self, idx: int, *, hi: bool = False) -> None:
+        """Conveyables go to the belts; non-conveyables to the NC flexi belt.
+        While loaders are asked to load more smalls, smalls jump the queue."""
+        pkg = self.pkgs[idx]
+        if not pkg.conveyable:
+            self.noncon_q.put(idx, hi=hi)
+            return
+        smalls = self.induct_mix == "smalls" and pkg.size in SMALL_SIZES
+        self.induct_q.put(idx, hi=hi or smalls)
+
+    def _nc_staffed(self) -> bool:
+        return any(
+            a.present and a.role == "nc_induct" and a.task != "off_shift" for a in self.assocs
+        )
 
     def _carryover_arrival(self, idx: int):
         yield self.env.timeout(self.config.induct.start_minute * 60)
@@ -979,16 +1262,21 @@ class StationOpsTwin:
                 yield self.env.timeout(600)
                 continue
             role = a.role
-            if role in ("induct", "stow", "problem_solve") and not self.pick_started:
+            if (
+                role in ("induct", "stow", "problem_solve", "nc_induct", "nc_stow")
+                and not self.induct_closed
+            ):
                 brk = self.in_break()
                 if brk:
                     self._set_task(a, brk[1], None, None)
                     yield self.env.timeout(max(1.0, brk[0] - self.env.now))
                     continue
-            if role == "induct":
+            if role in ("induct", "nc_induct"):
                 yield from self._induct_task(a)
             elif role == "stow":
                 yield from self._stow_task(a)
+            elif role == "nc_stow":
+                yield from self._nc_stow_task(a)
             elif role == "pick":
                 yield from self._pick_task(a)
             elif role == "problem_solve":
@@ -1014,6 +1302,9 @@ class StationOpsTwin:
     def _until_cutoff(self) -> float:
         return min(_IDLE_POLL_S, max(1.0, self.cutoff - self.env.now))
 
+    def _until_induct_end(self) -> float:
+        return min(_IDLE_POLL_S, max(1.0, self.induct_end - self.env.now))
+
     def _forcing(self) -> bool:
         return self.force_until is not None and self.env.now < self.force_until
 
@@ -1021,31 +1312,40 @@ class StationOpsTwin:
         return self.next_cycle_until is not None and self.env.now < self.next_cycle_until
 
     def _induct_task(self, a: _Assoc):
-        if self.pick_started and not (self._forcing() and a.home_role == "induct"):
-            self.reassign(a, "pick")
+        if self.induct_closed and not (self._forcing() and a.home_role in ("induct", "nc_induct")):
+            # induct finished: inductors help the stow drain, then pick
+            self.reassign(a, "stow")
             yield self.env.timeout(0)
             return
         line = a.line or 1
-        fast_end = (self.config.induct.start_minute + self.config.settings.fast_start_minutes) * 60
-        if self.env.now < fast_end:
-            self._set_task(a, "fast_start", f"L{line}", f"Induct {self.line_name(line)}")
-            yield self.env.timeout(fast_end - self.env.now)
-            return
+        if line not in self.line_started:
+            # induct fast start: the belt is set up and the first package lands
+            ready = self.config.induct.start_minute * 60 + (
+                self._setup_s(line) if line in self.induct_lines() else 0.0
+            )
+            self.line_started.add(line)
+            if self.env.now < ready:
+                self._set_task(a, "line_setup", f"L{line}", f"Induct {self.line_name(line)}")
+                yield self.env.timeout(ready - self.env.now)
+                return
         if self.line_down(line):
             self._set_task(a, "line_down", f"L{line}", f"Induct {self.line_name(line)}")
             yield self.env.timeout(
                 max(
                     1.0,
-                    min(self._line_up_at(line), max(self.cutoff, self.force_until or 0))
+                    min(self._line_up_at(line), max(self.induct_end, self.force_until or 0))
                     - self.env.now,
                 )
             )
             return
         auto = self.is_automated(line)
-        if not auto and len(self.noncon_q):
+        limit = self._until_induct_end() if not self._forcing() else _IDLE_POLL_S
+        if line == NC_LINE:
+            idx = yield from self._wait_get(self.noncon_q, a, limit)
+        elif not auto and len(self.noncon_q) and not self._nc_staffed():
+            # NC flexi belt unstaffed: a manual line takes the non-conveyables
             idx = yield from self._wait_get(self.noncon_q, a, 1)
         else:
-            limit = self._until_cutoff() if not self._forcing() else _IDLE_POLL_S
             idx = yield from self._wait_get(self.induct_q, a, limit)
         if idx is None:
             return
@@ -1053,15 +1353,15 @@ class StationOpsTwin:
         if pkg.status != "pending_induct":
             return
         if auto and not pkg.conveyable:
-            # non-conveyable: pulled off the automated line to manual handling
-            self.counters["noncon"] += 1
             self.noncon_q.put(idx)
             yield self.env.timeout(2)
             return
         pkg.status = "inducting"
         self._set_task(a, "inducting", pkg.tracking_id, f"Induct {self.line_name(line)}")
         ic = self.config.induct
-        dur = 3600 / self.line_rate(line) / a.skill * pkg.induct_mult
+        if not pkg.conveyable:
+            self.counters["noncon"] += 1
+        dur = 3600 / self.line_rate(line) / a.skill * pkg.induct_mult / max(0.3, self.induct_pace)
         if not pkg.manifested:
             dur += 10
         # micro-stop (jam clearing, label issue): the documented belt-gap defect
@@ -1113,6 +1413,7 @@ class StationOpsTwin:
         """Belt-gap accounting (documented): a gap between consecutive packages
         on one belt of 20–120 s is a downtime defect; lost hours sum them."""
         now = self.env.now
+        self.line_first_scan.setdefault(line, now)
         lo, hi = self.config.settings.belt_gap_defect_seconds
         last = self._last_scan.get(line)
         start = (self.config.induct.start_minute + self.config.settings.fast_start_minutes) * 60
@@ -1130,7 +1431,7 @@ class StationOpsTwin:
         pkg = self.pkgs[idx]
         if pkg.status != "missed_induct":
             return
-        if self.pick_started and not self._forcing():
+        if self.induct_closed and not self._forcing():
             pkg.status = "rolled_over"
             return
         pkg.status, pkg.problem = "problem_solve", "missed_induct"
@@ -1145,11 +1446,13 @@ class StationOpsTwin:
         if pkg.cycle == "UNPLANNED":
             pkg.cycle = self.config.cycle.name  # dynamic plan assigns the cycle at induct
             self.counters["unplanned_inducted"] += 1
-        if self.pick_started and not self._forcing():
+        if self.induct_closed and not self._forcing():
             pkg.status = "rolled_over"
             return
         self.counters["inducted"] += 1
         self.counters["inducted_auto" if self.is_automated(line) else "inducted_manual"] += 1
+        if line == NC_LINE or not pkg.conveyable:
+            self.counters["inducted_nc"] += 1
         self.line_stats[line]["inducted"] += 1
         self._inducted_times.append(self.env.now)
         if pkg.hv:
@@ -1163,6 +1466,12 @@ class StationOpsTwin:
         route = self.routes[pkg.route]
         if self.pick_started and route.status not in ("not_ready", "ready"):
             self._late_to_route(pkg)
+            return
+        if not pkg.conveyable:
+            # NC cage: sorted by cluster and zone range, then stowed by hand
+            pkg.status = "pending_stow"
+            pkg.location = f"NC cage {self.zone_side.get(route.zone.split('-')[0], route.cluster)}"
+            self.nc_stow_q.put(pkg.idx)
             return
         if self.is_automated(line):
             finger = self._finger(pkg)
@@ -1192,13 +1501,24 @@ class StationOpsTwin:
         if pkg.finger:
             self.finger_stats[pkg.finger]["buffer"] -= 1
         pkg.status = "pending_stow"
-        self.stow_q.put(pkg.idx)
+        aisle = self.routes[pkg.route].aisle
+        pkg.location = f"Hamper {aisle}"
+        pkg.hamper_at = self.env.now
+        self.dwell.dropped(pkg)
+        self.stow_q.put(pkg.idx, aisle)
+
+    def pkgs_lost_in(self, route: _Route) -> list[_Pkg]:
+        return [
+            self.pkgs[i]
+            for i in self.dwell.watch
+            if self.pkgs[i].lost_route == route.idx and self.pkgs[i].status == "pending_stow"
+        ]
 
     def _late_to_route(self, pkg: _Pkg) -> None:
         """Force-inducted after pick start: straight to the route's cart if the
         van hasn't left, otherwise into tomorrow's cycle."""
         route = self.routes[pkg.route]
-        if route.departed_at is None and route.status in ("staging", "staged", "picking"):
+        if route.left_at is None and route.status in ("staging", "staged", "picking"):
             pkg.status, pkg.staged_at, pkg.picked_at = "staged", self.env.now, self.env.now
             route.picked_count += 1
             self.counters["force_staged"] += 1
@@ -1206,28 +1526,148 @@ class StationOpsTwin:
             pkg.status = "next_cycle"
             self.counters["next_cycle"] += 1
 
+    def drain_deadline(self) -> float:
+        """Stowers keep draining the buffer after induct end; force-inducted
+        volume extends the drain by its time through the stow buffer."""
+        end = self.induct_end + self.config.stow.drain_minutes * 60
+        if self.force_until is not None:
+            end = max(end, self.force_until + self.config.sort.stow_buffer_minutes[1] * 60 + 300)
+        return end
+
     def _stow_draining(self) -> bool:
-        drain = self.config.stow.drain_minutes * 60
-        return self.env.now < self.cutoff + drain and (len(self.stow_q) > 0 or self.n_buffered > 0)
+        return self.env.now < self.drain_deadline() and (
+            len(self.stow_q) > 0 or self.n_buffered > 0 or len(self.nc_stow_q) > 0
+        )
+
+    # --- stow: aisle assignments ---------------------------------------------------
+
+    def active_aisles(self) -> list[str]:
+        return [x for x in self.aisles if x in self.aisle_capacity]
+
+    def _assign_stowers(self) -> None:
+        """Each stower works a block of neighbouring aisles (2–3 per stower,
+        owner-described). Recomputed whenever the stow crew changes; with too
+        few stowers the blocks grow (shown as under-coverage)."""
+        crew = [
+            x.login for x in self.assocs if x.present and x.role == "stow" and x.task != "off_shift"
+        ]
+        key = tuple(crew)
+        if key == self._stow_assign_key:
+            return
+        self._stow_assign_key = key
+        aisles = self.active_aisles()
+        n = len(crew)
+        self.stow_assignment = {}
+        if not n or not aisles:
+            return
+        lo, _hi = self.config.stow.aisles_per_stower
+        if n * lo >= len(aisles):
+            blocks = [aisles[i : i + lo] for i in range(0, len(aisles), lo)]
+        else:
+            w = {x: self.aisle_capacity.get(x, 1) for x in aisles}
+            target = sum(w.values()) / n
+            blocks, cur, acc = [], [], 0.0
+            for i, x in enumerate(aisles):
+                cur.append(x)
+                acc += w[x]
+                left = len(aisles) - i - 1
+                need = n - len(blocks) - 1
+                if (acc >= target and left >= need) or left == need:
+                    if len(blocks) < n - 1:
+                        blocks.append(cur)
+                        cur, acc = [], 0.0
+            if cur:
+                blocks.append(cur)
+        for i, login in enumerate(crew):
+            self.stow_assignment[login] = blocks[i % len(blocks)]
+
+    def aisles_per_stower(self) -> float | None:
+        """Average number of aisles each stower is assigned (blocks may be
+        shared by two stowers when there are more stowers than aisle pairs)."""
+        self._assign_stowers()
+        if not self.stow_assignment:
+            return None
+        return sum(len(v) for v in self.stow_assignment.values()) / len(self.stow_assignment)
 
     def _stow_task(self, a: _Assoc):
-        if self.pick_started and not self._stow_draining():
+        if self.induct_closed and not self._stow_draining():
             self.reassign(a, "pick")
             yield self.env.timeout(0)
             return
-        idx = yield from self._wait_get(
-            self.stow_q, a, self._until_cutoff() if not self.pick_started else 60
-        )
-        if idx is None:
+        self._assign_stowers()
+        own = self.stow_assignment.get(a.login) or self.active_aisles()
+        fallback = self.active_aisles() if self.config.stow.help_neighbours else None
+        limit = self._until_induct_end() if not self.induct_closed else 60
+        get = self.stow_q.get(own, fallback)
+        yield get | self.env.timeout(limit)
+        if not get.triggered:
+            self.stow_q.cancel(get)
+            self._go_idle(a)
             return
+        idx, aisle = get.value
         pkg = self.pkgs[idx]
+        if pkg.status != "pending_stow":
+            return  # the drain closed first (rolled over)
         route = self.routes[pkg.route]
         pkg.status = "stowing"
         self._set_task(a, "stowing", pkg.tracking_id, f"Aisle {route.aisle}")
+        if aisle not in own:
+            self.counters["stow_help"] += 1
         dur = 3600 / self.config.stow.rate_pph_per_stower / a.skill * pkg.stow_mult
+        if pkg.stower_err and not pkg.missort:
+            dur += self.config.stow.fsaf_rescan_seconds  # wrong bag scanned → re-scan
         yield self.env.timeout(dur)
         a.busy_s += dur
         a.units += 1
+        self._finish_stow(a, pkg, route)
+        if pkg.status == "stowed" and pkg.location == route.aisle:
+            self._handful_slip(pkg, aisle, route)
+
+    def _handful_slip(self, pkg: _Pkg, aisle: str, route: _Route) -> None:
+        """v2.4 (owner-described): a small parcel from the same handful sticks
+        between the fingers and drops into this bag without a scan. It stays
+        stow buffered in the system (twin ground truth: `lost_route`)."""
+        q = self.stow_q.q.get(aisle)
+        if not q:
+            return
+        j = int(_u("slipj", self.config.seed, pkg.idx) * min(3, len(q)))
+        _, idx = q[j]
+        x = self.pkgs[idx]
+        if x.size not in SMALL_SIZES or x.status != "pending_stow" or x.lost_route is not None:
+            return
+        if _u("slip", self.config.seed, idx) >= self.config.stow.handful_slip_rate:
+            return
+        del q[j]
+        self.stow_q.n -= 1
+        x.lost_route = route.idx
+        x.lost_bag = pkg.bag
+        self.counters["handful_slips"] += 1
+
+    def _nc_stow_task(self, a: _Assoc):
+        """NC cage: non-conveyables sorted by cluster and zone range (A1–A26,
+        B1–B34, B35–B68) and stowed by hand."""
+        if self.induct_closed and not self._stow_draining():
+            self.reassign(a, "pick")
+            yield self.env.timeout(0)
+            return
+        limit = self._until_induct_end() if not self.induct_closed else 60
+        idx = yield from self._wait_get(self.nc_stow_q, a, limit)
+        if idx is None:
+            return
+        pkg = self.pkgs[idx]
+        if pkg.status != "pending_stow":
+            return
+        route = self.routes[pkg.route]
+        pkg.status = "stowing"
+        self._set_task(a, "stowing", pkg.tracking_id, f"NC → {route.zone}")
+        dur = 3600 / self.config.stow.noncon_stow_rate_pph / a.skill * pkg.stow_mult
+        yield self.env.timeout(dur)
+        a.busy_s += dur
+        a.units += 1
+        self._finish_stow(a, pkg, route)
+
+    def _finish_stow(self, a: _Assoc, pkg: _Pkg, route: _Route) -> None:
+        idx = pkg.idx
         if pkg.missort and pkg.missort_caught and not pkg.reworked:
             # stow scan says wrong aisle cluster → problem solve → re-induct
             a.stow_to_ps += 1
@@ -1248,9 +1688,9 @@ class StationOpsTwin:
         else:
             pkg.stowed_by = a.login
             if pkg.stower_err and not pkg.missort:
-                # stower put it on the wrong rack: a first-sort-attempt failure
-                pkg.missort, pkg.missort_caught = True, False
-                pkg.misdivert_kind = "stower"
+                # v2.4 (owner-described): the stower scanned the wrong bag — the bag
+                # scan catches it (an FSAF for the stower), who re-scans the correct
+                # bag before the next parcel; the parcel ends up in the right bag
                 a.fsaf += 1
                 self.counters["stower_fsaf"] += 1
             if pkg.spot_u < self.config.stow.spot_check_rate:
@@ -1271,9 +1711,13 @@ class StationOpsTwin:
             pkg.ps_state = "resolved"
         if location == route.aisle:
             self.aisle_level[route.aisle] += 1
+            self.route_stowed[route.idx] += 1
+            ppb = self.config.outbound.packages_per_bag
+            pkg.bag = f"{route.zone}/{(self.route_stowed[route.idx] - 1) // ppb + 1}"
         self.counters["stowed"] += 1
         self.cluster_stats[route.cluster]["stowed"] += 1
         self._stowed_times.append(self.env.now)
+        self.dwell.stowed(pkg)
 
     def _problem_task(self, a: _Assoc):
         if self.pick_started and not len(self.problem_q):
@@ -1341,11 +1785,11 @@ class StationOpsTwin:
             pkg.ps_state = "pending_reinduct"
             self.counters["pending_reinduct"] += 1
             pkg.missort = False
-        if self.pick_started and not self._forcing():
+        if self.induct_closed and not self._forcing():
             pkg.status = "rolled_over"
         else:
             pkg.status = "pending_induct"
-            self.induct_q.put(idx, hi=True)
+            self._queue_induct(idx, hi=True)
         self._go_idle(a)
 
     def _approval(self, pkg: _Pkg, wi: dict):
@@ -1362,11 +1806,11 @@ class StationOpsTwin:
             self.counters["fc_return"] += 1
             return
         pkg.ps_state, pkg.reworked, pkg.problem = "pending_stow", True, None
-        if self.pick_started and not self._forcing():
+        if self.induct_closed and not self._forcing():
             pkg.status = "rolled_over"
         else:
             pkg.status = "pending_induct"
-            self.induct_q.put(pkg.idx, hi=True)
+            self._queue_induct(pkg.idx, hi=True)
 
     def _network_stow(self, rec: dict):
         yield self.env.timeout((10 + 25 * _u("nms", rec["id"])) * 60)
@@ -1433,6 +1877,10 @@ class StationOpsTwin:
         route.status, route.picker = "picking", a.login
         route.pick_started_at = self.env.now
         pick_ids = [i for i in route.packages if self.pkgs[i].status == "stowed"]
+        # v2.4: a parcel that slipped into this route's bag leaves with it
+        for p in self.pkgs_lost_in(route):
+            p.status, p.location = "wrong_route", route.route_id
+            self.counters["wrong_route"] += 1
         dur = (lab.pick_base_minutes * 60 + len(pick_ids) * lab.pick_seconds_per_package) / a.skill
         route.pick_eta = self.env.now + dur
         self._set_task(a, "picking", route.route_id, f"Aisle {route.aisle}")
@@ -1636,12 +2084,12 @@ class StationOpsTwin:
             by_route[p.route].append(p)
         for ridx, pkgs in by_route.items():
             route = self.routes[ridx]
-            if route.departed_at is None:
+            if route.left_at is None:
                 walk = 60 / a.skill
                 self._set_task(a, "sweep_restage", route.route_id, route.staging_location)
                 yield self.env.timeout(walk)
                 a.busy_s += walk
-            if route.departed_at is None:
+            if route.left_at is None:
                 for p in pkgs:
                     p.status = "staged" if route.staged_at is not None else "picked"
                     p.staged_at = self.env.now if route.staged_at is not None else None
@@ -1665,14 +2113,14 @@ class StationOpsTwin:
                     "route_id": route.route_id,
                     "packages": len(pkgs),
                     "reasons": sorted({p.left_reason or "?" for p in pkgs}),
-                    "outcome": "staged" if route.departed_at is None else "cluster_transfer",
+                    "outcome": "staged" if route.left_at is None else "cluster_transfer",
                     "by": a.login,
                 }
             )
             self.notify(
                 "supervisor",
                 "sweep_found",
-                "info" if route.departed_at is None else "warning",
+                "info" if route.left_at is None else "warning",
                 f"Sweep found {len(pkgs)} package(s) in {aisle}",
                 f"{a.login}: {len(pkgs)} {route.route_id} package(s) — {outcome}.",
                 route_id=route.route_id,
@@ -1769,13 +2217,34 @@ class StationOpsTwin:
         if route.staged_at is None:
             ev = self._staged_events.setdefault(route.idx, self.env.event())
             yield ev
-        earliest = route.planned_depart - 15 * 60
+        # loading opens when the route's wave starts
+        earliest = route.planned_depart - self.config.dispatch.wave_minutes * 60
         if self.env.now < earliest:
             yield self.env.timeout(earliest - self.env.now)
+        disp = self.config.dispatch
         d.state = "loading"
         route.status = "loading"
-        yield self.env.timeout(self.config.dispatch.load_minutes * 60)
-        self._depart(route, d)
+        yield self.env.timeout(disp.load_minutes * 60)
+        # the driver scans every cart of the route, then swipes to finish
+        for _ in range(max(1, route.carts)):
+            yield self.env.timeout(disp.cart_scan_minutes * 60)
+            route.carts_scanned += 1
+        self._leave(route, d)
+        if d.forget_swipe:
+            route.swipe_pending = True
+            route.status = "staged"  # the system still shows it staged
+            d.swipe_event = self.env.event()
+            self.env.process(self._swipe_watch(route))
+            self.log(
+                "dispatch",
+                f"{route.route_id}: van left the yard but {d.driver_id} didn't swipe to finish",
+            )
+            yield self.env.timeout(d.swipe_chase_s) | d.swipe_event
+            if d.swipe_event.triggered and route.swipe_reminded_at is not None:
+                yield self.env.timeout(disp.swipe_reminder_minutes * 60)
+            else:
+                self.counters["swipe_chased"] += 1
+        self._swipe(route, d)
 
     def _vsa(self, d: _Driver):
         """Yard marshal vehicle safety audit before loading. Marshals are a
@@ -1884,11 +2353,12 @@ class StationOpsTwin:
         yield self.env.timeout(d.travel_s)
         yield from self._check_in_and_go(d)
 
-    def _depart(self, route: _Route, d: _Driver) -> None:
+    def _leave(self, route: _Route, d: _Driver) -> None:
+        """The van physically leaves the yard with every cart scanned —
+        deliveries start now whether or not the driver swiped to finish."""
         o, disp = self.config.outbound, self.config.dispatch
         now = self.env.now
-        route.departed_at = d.departed_at = now
-        route.status = "departed"
+        route.left_at = now
         d.state = "on_road"
         late_s = max(0.0, now - route.planned_depart)
         slack_s = (o.driver_window_hours - route.duration_hours) * 3600
@@ -1909,18 +2379,10 @@ class StationOpsTwin:
             else:
                 pkg.attempted, pkg.delivered = False, False
         d.return_at = now + route.duration_hours * 3600 + 20 * 60
-        if not d.forget_swipe:
-            d.swiped_at = d.return_at
-        tol = disp.otd_tolerance_minutes * 60
-        self.log(
-            "dispatch",
-            f"{route.route_id} departed "
-            + ("on time" if late_s <= tol else f"{late_s / 60:.0f} min late"),
-        )
-        if all(r.departed_at is not None or r.sidelined for r in self.routes):
+        if all(r.left_at is not None or r.sidelined for r in self.routes):
             self.departures_done = True
             self.departures_done_at = now
-            self.log("shift", "All routes departed — associates finishing their shift")
+            self.log("shift", "All routes left the yard — associates finishing their shift")
             # inducted into today's cycle after the cut without a cycle change →
             # held as wrong-cycle induct (needs problem solve tomorrow)
             held = 0
@@ -1928,13 +2390,38 @@ class StationOpsTwin:
                 if (
                     p.status == "rolled_over"
                     and p.inducted_at is not None
-                    and p.inducted_at >= self.cutoff
+                    and p.inducted_at >= self.induct_end
                 ):
                     p.status = "held_wrong_cycle"
                     held += 1
             self.counters["held_wrong_cycle"] += held
             self.env.process(self.closeout.run())
             self.env.process(self._end_of_day())
+
+    def _swipe_watch(self, route: _Route):
+        """Every cart scanned to the van and no swipe a minute later: the
+        dispatch screen shows it (route still staged) — wake the agents."""
+        yield self.env.timeout(61)
+        if route.swipe_pending:
+            self.urgent = True
+
+    def _swipe(self, route: _Route, d: _Driver) -> None:
+        """Swipe to finish: the route counts as departed now (OTD is measured
+        against the end of its wave)."""
+        disp = self.config.dispatch
+        now = self.env.now
+        route.departed_at = d.departed_at = d.swiped_at = now
+        route.status = "departed"
+        route.swipe_pending = False
+        late_s = max(0.0, now - route.planned_depart)
+        tol = disp.otd_tolerance_minutes * 60
+        if route.left_at is not None and now - route.left_at > 60:
+            self.work_items.resolve("swipe_pending", route.route_id, "driver swiped to finish")
+        self.log(
+            "dispatch",
+            f"{route.route_id} swiped to finish — departed "
+            + ("on time" if late_s <= tol else f"{late_s / 60:.0f} min late (after wave end)"),
+        )
 
     def _end_of_day(self):
         last = max((d.return_at or 0) for d in self.drivers)
@@ -1946,10 +2433,13 @@ class StationOpsTwin:
     # --- cycle --------------------------------------------------------------
 
     def _cycle_process(self):
-        while self.env.now < self.cutoff:
-            yield self.env.timeout(self.cutoff - self.env.now)
-        self.pick_started = True
-        self.log("cycle", f"Pick started for {self.config.cycle.name} — induct blocked")
+        name = self.config.cycle.name
+        while self.env.now < self.induct_end:
+            yield self.env.timeout(self.induct_end - self.env.now)
+        # induct finished: the supervisor requests sequencing (every package gets
+        # a driver and route code); induct closes for the cycle
+        self.induct_closed = True
+        self.sequencing_requested_at = self.env.now
         forcing = self._forcing()
         if not forcing:
             for pkg in self.pkgs:
@@ -1958,11 +2448,32 @@ class StationOpsTwin:
         on_floor = sum(
             1 for p in self.pkgs if p.status == "rolled_over" and p.arrived_at is not None
         )
+        self.log("cycle", f"Induct finished for {name} — sequencing requested")
+        self.notify(
+            "supervisor",
+            "sequencing_requested",
+            "info",
+            f"Sequencing requested for {name}",
+            f"Induct closed at {clock(self.env.now / 60)}. Every package now gets a driver and "
+            f"route code; the wave plan is ready for pick & stage at {clock(self.cutoff / 60)}. "
+            f"{on_floor} package(s) on the floor were not inducted in time.",
+        )
+        for a in self.assocs:
+            if a.role in ("induct", "nc_induct") and not forcing:
+                self.reassign(a, "stow")
+        while self.env.now < self.cutoff:
+            yield self.env.timeout(self.cutoff - self.env.now)
+        self.sequenced_at = self.env.now
+        self.pick_started = True
+        self.log("cycle", f"Sequencing done — pick & stage started for {name}, induct blocked")
+        on_floor = sum(
+            1 for p in self.pkgs if p.status == "rolled_over" and p.arrived_at is not None
+        )
         self.notify(
             "manager",
             "cycle_pick_started",
             "warning",
-            f"Pick has started for {self.config.cycle.name} — induct is blocked",
+            f"Pick has started for {name} — induct is blocked",
             f"{on_floor} package(s) on the floor missed the cycle. Change the cycle (move them to "
             "tomorrow cleanly), force-induct late volume whose routes haven't left, or enable "
             "the next cycle for new arrivals.",
@@ -1970,21 +2481,19 @@ class StationOpsTwin:
         for r in self.routes:
             if r.status == "not_ready":
                 r.status = "ready"
-        for a in self.assocs:
-            if a.role == "induct" and not forcing:
-                self.reassign(a, "pick")
-        # stowers keep draining the stow buffer (see _stow_draining), then pick
 
     def _drain_end(self):
-        """When the stow drain after pick start ends, whatever is still in the
-        stow buffer missed the cycle (rolls over)."""
+        """When the stow drain after induct end ends, whatever is still in the
+        stow buffer / hampers / NC cage missed the cycle (rolls over)."""
         while True:
-            end = self.cutoff + self.config.stow.drain_minutes * 60
+            end = self.drain_deadline()
             if self.env.now >= end:
                 break
             yield self.env.timeout(end - self.env.now)
         n = 0
         for p in self.pkgs:
+            if p.status == "pending_stow" and p.lost_route is not None:
+                continue  # physically in another route's bag — still "stow buffered"
             if p.status in ("stow_buffered", "pending_stow"):
                 if p.status == "stow_buffered":
                     self.n_buffered -= 1
@@ -1992,6 +2501,8 @@ class StationOpsTwin:
                         self.finger_stats[p.finger]["buffer"] -= 1
                 p.status = "rolled_over"
                 n += 1
+        self.stow_q = _StowQueue(self.env, self.aisles)
+        self.nc_stow_q = _Queue(self.env)
         if n:
             self.log("cycle", f"Stow drain closed — {n} buffered package(s) rolled over")
 
@@ -2010,6 +2521,7 @@ class StationOpsTwin:
                     "picked",
                     "inducted_auto",
                     "inducted_manual",
+                    "inducted_nc",
                 ):
                     s[k].append(self.counters[k] - last[k])
                     last[k] = self.counters[k]
@@ -2036,9 +2548,9 @@ class StationOpsTwin:
             w = st.induct_fph_window_minutes * 60
             # skip breaks and the FPH window after one (rolling FPH reads 0 there)
             settling = self.in_break(t) or self.in_break(t - w)
-            if start <= t < self.cutoff and not settling:
+            if start <= t < self.induct_end and not settling:
                 self._wip_samples.append(self.wip_minutes())
-            if t > start and t <= self.cutoff + 1 and (t - start) % interval == 0:
+            if t > start and t <= self.induct_end + 1 and (t - start) % interval == 0:
                 # documented: compliance over 15-minute intervals within thresholds
                 samples = [x for x in self._wip_samples if x is not None]
                 self._wip_samples = []
@@ -2049,7 +2561,13 @@ class StationOpsTwin:
                         {"end": t / 60, "clock": clock(t / 60), "wip": round(avg, 1), "ok": ok}
                     )
             self.work_items.tick()
+            self.floor_tasks.tick()
+            self.dwell.tick()
             yield self.env.timeout(WIP_SAMPLE_MINUTES * 60)
+
+    def schedule(self, iv: Intervention) -> None:
+        """Apply `iv` at its `at_minute` (now, if that has passed)."""
+        self.env.process(self._scheduled(iv))
 
     def _scheduled(self, iv: Intervention):
         if self.env.now < iv.at_minute * 60:
@@ -2062,7 +2580,7 @@ class StationOpsTwin:
         if a.role == role:
             return
         a.role = role
-        if role != "induct":
+        if role not in ("induct", "nc_induct"):
             a.line = None
         a.history.append((self.env.now / 60, role))
 
@@ -2138,7 +2656,7 @@ class StationOpsTwin:
         return record
 
     def _act_add_stowers(self, iv, n):
-        if self.env.now >= self.cutoff:
+        if self.env.now >= self.induct_end:
             return "no-op: stow window already closed"
         got = self._call_vet(n, "stow")
         if not got:
@@ -2153,8 +2671,8 @@ class StationOpsTwin:
         return f"VET: {got} flex picker(s) called in" if got else "no-op: flex pool exhausted"
 
     def _act_open_induct_line(self, iv, n):
-        if self.env.now >= self.cutoff:
-            return "no-op: induct already blocked by pick start"
+        if self.env.now >= self.induct_end:
+            return "no-op: induct already finished (sequencing requested)"
         if self.extra_lines >= MAX_SPARE_LINES:
             return f"no-op: all {MAX_SPARE_LINES} spare induct stations already open"
         donor = next(
@@ -2175,14 +2693,19 @@ class StationOpsTwin:
     def _act_extend_cutoff(self, iv, n):
         room = MAX_CUTOFF_EXTENSION_MINUTES - self.cutoff_extension_minutes
         minutes = max(0.0, min(iv.amount, room))
-        if self.env.now >= self.cutoff or minutes == 0:
-            return "no-op: pick already started or extension cap reached"
+        if self.induct_closed or minutes == 0:
+            return "no-op: sequencing already requested or extension cap reached"
+        # induct runs longer: sequencing is requested later, so pick starts later
+        self.induct_end += minutes * 60
         self.cutoff += minutes * 60
         self.cutoff_extension_minutes += minutes
         for a in self.assocs:
             if a.home_role == "pick" and not a.vet and a.task == "off_shift":
                 a.shift_start = max(a.shift_start, self.cutoff - 15 * 60)
-        return f"pick start moved to {clock(self.cutoff / 60)} (+{minutes:.0f} min)"
+        return (
+            f"induct end / sequencing moved to {clock(self.induct_end / 60)}, pick start to "
+            f"{clock(self.cutoff / 60)} (+{minutes:.0f} min)"
+        )
 
     def _act_priority_late_linehauls(self, iv, n):
         self.priority_late = True
@@ -2201,7 +2724,15 @@ class StationOpsTwin:
         to = iv.target or iv.params.get("to_role", "stow")
         if to in ("induct",):
             return "no-op: use open_induct_line to staff an induct line"
-        got = self._take_associates(n, to, fr)
+        # v2.3: a recommendation names the people; move those if still available
+        named = [
+            a
+            for a in map(self.assoc_by_login, iv.params.get("who") or [])
+            if a and a.present and a.role == fr and a.task != "off_shift"
+        ][:n]
+        for a in named:
+            self.reassign(a, to)
+        got = len(named) + self._take_associates(n - len(named), to, fr)
         return (
             f"moved {got} associate(s) {fr} → {to}"
             if got
@@ -2239,7 +2770,7 @@ class StationOpsTwin:
     def _act_move_route_wave(self, iv, n):
         r = self.route_by_id(iv.target)
         waves = self.config.outbound.wave_stage_by_minutes
-        if r is None or r.departed_at is not None or r.status == "loading":
+        if r is None or r.left_at is not None or r.status == "loading":
             return "no-op: route departed/loading or unknown"
         step = max(1, n)
         new_w = min(len(waves) - 1, r.wave + step)
@@ -2296,7 +2827,7 @@ class StationOpsTwin:
     def _act_reassign_standby(self, iv, n):
         r = self.route_by_id(iv.target)
         now = self.env.now
-        if r is None or r.departed_at is not None:
+        if r is None or r.left_at is not None:
             return "no-op: route departed or unknown"
         if self.standby_remaining.get(r.dsp, 0) <= 0:
             return f"no-op: {r.dsp} has no standby driver left"
@@ -2348,7 +2879,7 @@ class StationOpsTwin:
             route_id=r.route_id,
         )
         if (
-            all(x.departed_at is not None or x.sidelined for x in self.routes)
+            all(x.left_at is not None or x.sidelined for x in self.routes)
             and not self.departures_done
         ):
             self.departures_done = True
@@ -2357,14 +2888,29 @@ class StationOpsTwin:
             self.env.process(self._end_of_day())
 
     def _act_notify_swipe_finish(self, iv, n):
+        """Remind drivers whose van has left (every cart scanned) but who
+        haven't swiped to finish — the route only counts as departed then."""
         now = self.env.now
         pending = [
-            d for d in self.drivers if d.return_at and d.return_at <= now and d.swiped_at is None
+            r
+            for r in self.routes
+            if r.swipe_pending
+            and r.swipe_reminded_at is None
+            and (iv.target in (None, "all") or r.route_id == iv.target)
         ]
-        for d in pending:
-            d.swiped_at = now + 5 * 60
+        for r in pending:
+            r.swipe_reminded_at = now
+            d = self.drivers[r.driver]
             d.swipe_notified = True
-        return f"{len(pending)} returned driver(s) reminded to swipe to finish"
+            if d.swipe_event is not None and not d.swipe_event.triggered:
+                d.swipe_event.succeed()
+        if not pending:
+            return "no-op: no route is waiting for swipe to finish"
+        ids = ", ".join(r.route_id for r in pending[:6])
+        return (
+            f"{len(pending)} driver(s) reminded to swipe to finish ({ids}) — each route "
+            f"counts as departed only when they swipe"
+        )
 
     def _act_start_scrub(self, iv, n):
         kind = iv.target or "in_station"
@@ -2447,9 +2993,18 @@ class StationOpsTwin:
             "DSPs of both routes told to check labels"
         )
 
+    def resolve_aisle(self, target: str | None) -> str | None:
+        """An aisle id ("B19-B20"), a zone ("B19") or a zone slot ("B19-3C")."""
+        if not target:
+            return None
+        t = target.strip().upper()
+        if t in self.aisles:
+            return t
+        return self.zone_aisle.get(t.split("-")[0])
+
     def _act_direct_sweep(self, iv, n):
-        aisle = iv.target
-        if aisle not in self.aisles:
+        aisle = self.resolve_aisle(iv.target)
+        if aisle is None:
             return "no-op: unknown aisle"
         if aisle in self.sweep_priority or aisle in self.sweeping:
             return f"no-op: aisle {aisle} already being swept"
@@ -2458,6 +3013,11 @@ class StationOpsTwin:
                 return "no-op: no sweeper available"
         self.sweep_priority.append(aisle)
         return f"sweeper directed to aisle {aisle} next"
+
+    def _act_search_bags(self, iv, n):
+        """v2.4: someone searched the named bags for a missing parcel (floor)."""
+        bags = [str(b) for b in (iv.params or {}).get("bags", [])]
+        return self.dwell.search(iv.target or "", bags, iv.source)
 
     def _act_request_replacement_van(self, iv, n):
         r = self.route_by_id(iv.target)
@@ -2504,25 +3064,30 @@ class StationOpsTwin:
         haven't departed (bounded window)."""
         cap = self.config.cycle.max_force_induct_minutes
         minutes = max(5.0, min(float(iv.amount or 15), cap))
-        if self.env.now < self.cutoff - 60 * 60:
-            return "no-op: force induct is for the pick-start window (within 60 min of pick start)"
-        start = max(self.env.now, self.cutoff)
+        if self.env.now < self.induct_end - 60 * 60:
+            return "no-op: force induct is for the induct-end window (within 60 min of induct end)"
+        start = max(self.env.now, self.induct_end)
         end = start + minutes * 60
         if self.force_until is not None and self.force_until >= end:
             return "no-op: force induct already open that long"
         self.force_until = end
         requeued = 0
-        if self.pick_started:
+        if self.induct_closed:
             for p in self.pkgs:
                 if p.status == "rolled_over" and p.arrived_at is not None and p.inducted_at is None:
                     p.status = "pending_induct"
-                    self.induct_q.put(p.idx, hi=True)
+                    self._queue_induct(p.idx, hi=True)
                     requeued += 1
             for a in self.assocs:
-                if a.present and a.home_role == "induct" and a.home_line and a.role == "pick":
-                    if a.task not in ("picking", "staging"):
-                        self.reassign(a, "induct")
-                        a.line = a.home_line
+                if (
+                    a.present
+                    and a.home_role in ("induct", "nc_induct")
+                    and a.home_line
+                    and a.role in ("pick", "stow")
+                ):
+                    # they finish the task in hand, then return to their belt
+                    self.reassign(a, a.home_role)
+                    a.line = a.home_line
         self.cycle_changes.append(
             {
                 "clock": clock(self.env.now / 60),
@@ -2539,8 +3104,8 @@ class StationOpsTwin:
     def _act_change_cycle(self, iv, n):
         """Move rolled-over volume on the floor into tomorrow's cycle cleanly
         (no wrong-cycle holds, no re-induct tomorrow)."""
-        if not self.pick_started:
-            return "no-op: change cycle applies once pick has started"
+        if not self.induct_closed:
+            return "no-op: change cycle applies once induct has finished for the cycle"
         moved = 0
         for p in self.pkgs:
             if p.status == "rolled_over" and p.arrived_at is not None:
@@ -2607,6 +3172,126 @@ class StationOpsTwin:
     def _act_rerun_rotation(self, iv, n):
         return self.closeout.rerun_rotation(iv.source)
 
+    # --- v2.3 action policy ------------------------------------------------------------
+
+    def assoc_by_login(self, login: str | None) -> _Assoc | None:
+        return next((a for a in self.assocs if a.login == login), None)
+
+    def _act_swap_associates(self, iv, n):
+        """A slower associate on a belt changes places with a faster one who is
+        on shift doing another task (owner-described: replace the slowest
+        loader with someone who loaded faster in previous shifts)."""
+        out = self.assoc_by_login(iv.params.get("out"))
+        inn = self.assoc_by_login(iv.params.get("in"))
+        if out is None or inn is None:
+            return "no-op: associate not found"
+        if self.induct_closed:
+            return "no-op: induct already finished"
+        for a in (out, inn):
+            if not a.present or a.task == "off_shift":
+                return f"no-op: {a.login} is not on the floor"
+        if out.role not in ("induct", "nc_induct") or out.line is None:
+            return f"no-op: {out.login} is not on a belt any more"
+        if inn.role in ("induct", "nc_induct"):
+            return f"no-op: {inn.login} is already on a belt"
+        line, role = out.line, inn.role
+        self.reassign(out, role)
+        self.reassign(inn, out.home_role if out.home_role in ("induct", "nc_induct") else "induct")
+        inn.line = line
+        return (
+            f"{inn.login} now on {self.line_name(line)}; {out.login} moved to "
+            f"{role.replace('_', ' ')}"
+        )
+
+    def _act_refresh_truckfile(self, iv, n):
+        return self.closeout.refresh_truckfile(iv.source)
+
+    def _act_approve_plan(self, iv, n):
+        return self.closeout.approve_plan(iv.source)
+
+    # --- v2.1 flow balance (owner-described) -----------------------------------------
+
+    def _flow_log(self, action: str, detail: str) -> None:
+        self.flow_actions.append(
+            {
+                "minute": self.env.now / 60,
+                "clock": clock(self.env.now / 60),
+                "action": action,
+                "detail": detail,
+                "wip": round(self.wip_minutes() or 0.0, 1),
+            }
+        )
+
+    def _act_induct_mix(self, iv, n):
+        """Induct below stow (stowers waiting, WIP falling): loaders are asked
+        to load more smalls than mediums/OVs until WIP is back, then return to
+        the regular mix."""
+        mode = (iv.target or "smalls").lower()
+        if mode not in ("smalls", "regular"):
+            return "no-op: induct mix is 'smalls' or 'regular'"
+        if self.induct_closed:
+            return "no-op: induct already finished"
+        if mode == self.induct_mix:
+            return f"no-op: loaders already on the {mode} mix"
+        self.induct_mix = mode
+        if mode == "smalls":
+            moved = self.induct_q.promote(lambda i: self.pkgs[i].size in SMALL_SIZES)
+            self._flow_log("smalls_first", f"{moved} small package(s) moved ahead")
+            return (
+                f"induct loaders asked to load more smalls than mediums/OVs ({moved} queued "
+                "smalls moved ahead) — return to the regular mix once stow WIP is back in band"
+            )
+        self._flow_log("regular_mix", "loaders back on the regular mix")
+        return "induct loaders back on the regular mix"
+
+    def _act_pace_induct(self, iv, n):
+        """Induct running ahead of stow (WIP climbing): loaders slow down —
+        or back to normal pace once WIP is back."""
+        mode = (iv.target or "slow").lower()
+        if mode not in ("slow", "normal"):
+            return "no-op: pace is 'slow' or 'normal'"
+        if self.induct_closed:
+            return "no-op: induct already finished"
+        pace = self.config.sizes.slow_loader_pace if mode == "slow" else 1.0
+        if abs(pace - self.induct_pace) < 1e-9:
+            return f"no-op: loaders already at {mode} pace"
+        self.induct_pace = pace
+        self._flow_log("slow_loaders" if mode == "slow" else "normal_pace", f"pace x{pace:g}")
+        if mode == "slow":
+            return (
+                f"induct loaders asked to slow down (pace x{pace:g}) until stowers catch up "
+                "and stow WIP is back in band"
+            )
+        return "induct loaders back to normal pace"
+
+    def _act_pause_belt(self, iv, n):
+        """Stop one belt until stow catches up — the last resort: a stopped
+        belt is a downtime stop, loses induct time and restarts with a ramp,
+        which hurts everything downstream."""
+        if self.induct_closed:
+            return "no-op: induct already finished"
+        t = str(iv.target or self.config.induct.lines).strip().upper()
+        if t in ("NC", "NC1", str(NC_LINE)):
+            line = NC_LINE
+        else:
+            digits = "".join(ch for ch in t if ch.isdigit())
+            line = int(digits) if digits else -1
+            if line < 1 or line > self.total_lines():
+                return f"no-op: no belt {iv.target}"
+        if self.line_down(line):
+            return f"no-op: {self.line_name(line)} is already stopped"
+        minutes = max(5.0, min(float(iv.amount or 15), 45.0))
+        ramp = self.config.sizes.belt_restart_minutes
+        now = self.env.now
+        self.line_down_windows.append((line, now, now + (minutes + ramp) * 60, "paused"))
+        self.gap_stops[line] += 1  # a stopped belt is a downtime stop (DPMO)
+        self.paused_minutes[line] += minutes + ramp
+        self._flow_log("pause_belt", f"{self.line_name(line)} stopped {minutes:.0f} min")
+        return (
+            f"{self.line_name(line)} stopped for {minutes:.0f} min (+{ramp:.0f} min restart) so "
+            "stow can catch up — a downtime stop that costs induct time downstream"
+        )
+
     def driver_targets(self, target: str | None) -> list[_Driver]:
         live = [d for d in self.drivers if d.state in ("off_duty", "en_route") and not d.standby]
         if target in (None, "late", "at_risk"):
@@ -2657,9 +3342,13 @@ class StationOpsTwin:
         return max(1, stowers) * self.config.stow.rate_pph_per_stower / 60
 
     def inc_pending_stow(self) -> int:
-        """INC (documented): valid induct scan, not stowed."""
+        """INC (documented): valid induct scan, not stowed (stow buffer, aisle
+        hampers, the NC cage and packages in a stower's hands)."""
         return (
-            self.n_buffered + len(self.stow_q) + sum(1 for a in self.assocs if a.task == "stowing")
+            self.n_buffered
+            + len(self.stow_q)
+            + len(self.nc_stow_q)
+            + sum(1 for a in self.assocs if a.task == "stowing")
         )
 
     def stow_fph(self) -> float:

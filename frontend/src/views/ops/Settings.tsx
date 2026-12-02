@@ -1,7 +1,9 @@
-// Settings (HANDOFF_V2 E1/E2): the metric engine's editable thresholds, each
-// with its provenance, plus the read-only site profile and break schedule.
-// Changes apply to the current simulated session only.
+// Settings (HANDOFF_V2 E1/E2, v2.1): tabbed — OPS Clock (scheduled vs. current
+// activity times + site profile), Breaks (paid/unpaid), WIP Settings (the
+// metric engine's editable thresholds, each with its provenance) and Indirect
+// HC rules. Changes apply to the current simulated session only.
 import { useState } from "react";
+import { WhoDoesWhat } from "../../components/WhoDoesWhat";
 import { ApiError } from "../../api/client";
 import { type SettingsView, useUpdateSettings } from "../../api/runtimeV2";
 import { Card } from "../../components/Card";
@@ -9,8 +11,7 @@ import { DataSourceBadge } from "../../components/DataSourceBadge";
 import { DataTable } from "../../components/DataTable";
 import { DataUpdated, ProvenanceBadge } from "../../components/MetricDrawer";
 import { PageHeader } from "../../components/PageHeader";
-import { LiveGate } from "../../components/live";
-import { clockOf } from "../../api/stationOps";
+import { LiveGate, Pill, Tabs } from "../../components/live";
 
 type EditableKey = "stow_wip_lower_min" | "stow_wip_upper_min" | "stow_wip_compliance_target" | "induct_dwell_minutes";
 
@@ -122,66 +123,186 @@ function Editor({ st }: { st: SettingsView }) {
   );
 }
 
+const TABS = ["OPS Clock", "Breaks", "WIP Settings", "Indirect HC", "Who does what"] as const;
+type Tab = (typeof TABS)[number];
+
 export function Settings() {
+  const [tab, setTab] = useState<Tab>("OPS Clock");
   return (
     <div>
       <PageHeader eyebrow="Analyze & govern" title="Settings" badges={<DataSourceBadge kind="simulated" />}>
-        Thresholds the metric engine uses, with where each default comes from. Edits apply to the current simulated
-        session; documented defaults are the station owner's, proposed ones are StationOS assumptions.
+        Site operating clock, breaks, the thresholds the metric engine uses (with where each default comes from) and indirect
+        headcount rules. Edits apply to the current simulated session; documented defaults are the station owner's, proposed
+        ones are StationOS assumptions.
       </PageHeader>
       <style>{SETTINGS_CSS}</style>
+      <Tabs tabs={TABS} value={tab} onChange={setTab} />
       <LiveGate>
         {(s) => {
           const st = s.views.settings;
-          const readOnly = Object.entries(st.values).filter(([k]) => !st.editable.includes(k) && k !== "breaks");
-          return (
-            <div className="stack">
-              <Card title="Editable thresholds">
-                <Editor st={st} />
+          if (tab === "OPS Clock") return <OpsClock st={st} />;
+          if (tab === "Breaks") return <Breaks st={st} />;
+          if (tab === "Indirect HC") return <IndirectHc st={st} />;
+          if (tab === "Who does what")
+            return (
+              <Card title="Who does what — action classes">
+                <WhoDoesWhat />
               </Card>
-              <div className="grid-2">
-                <Card title="Other metric settings (read-only)">
-                  <DataTable
-                    columns={[
-                      { key: "k", label: "Setting", value: (r) => label(r[0]) },
-                      { key: "v", label: "Value", num: true, value: (r) => fmtVal(r[1]) },
-                      { key: "p", label: "Provenance", render: (r) => <ProvenanceBadge status={provKind(st.provenance[r[0]])} /> },
-                    ]}
-                    rows={readOnly}
-                    rowKey={(r) => r[0]}
-                    maxHeight={360}
-                  />
-                </Card>
-                <Card title="Site profile (read-only)">
-                  <dl className="settings-kv" data-testid="site-profile">
-                    {Object.entries(st.site_profile).map(([k, v]) => (
-                      <div key={k}>
-                        <dt>{label(k)}</dt>
-                        <dd className="tabular">{fmtVal(v)}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                </Card>
-              </div>
-              <Card title="Break schedule (read-only)">
-                <DataTable
-                  columns={[
-                    { key: "label", label: "Break", value: (b) => b.label },
-                    { key: "start", label: "Starts", value: (b) => clockOf(b.start_minute) },
-                    { key: "minutes", label: "Minutes", num: true, value: (b) => b.minutes },
-                    { key: "prov", label: "Provenance", render: () => <ProvenanceBadge status={provKind(st.provenance.breaks)} /> },
-                  ]}
-                  rows={st.values.breaks ?? []}
-                  rowKey={(b) => `${b.label}-${b.start_minute}`}
-                  maxHeight={240}
-                />
-                <DataUpdated />
-              </Card>
-            </div>
-          );
+            );
+          return <WipSettings st={st} />;
         }}
       </LiveGate>
     </div>
+  );
+}
+
+function OpsClock({ st }: { st: SettingsView }) {
+  return (
+    <div className="grid-2">
+      <Card title="OPS clock">
+        <DataTable
+          testId="ops-clock"
+          columns={[
+            { key: "activity", label: "Activity" },
+            { key: "scheduled", label: "Scheduled", num: true },
+            {
+              key: "current",
+              label: "Current",
+              num: true,
+              render: (r) =>
+                r.current !== r.scheduled ? (
+                  <span>
+                    <strong className="tabular">{r.current}</strong> <span className="cell-tag cell-tag--behind">changed</span>
+                  </span>
+                ) : (
+                  <span className="tabular">{r.current}</span>
+                ),
+            },
+          ]}
+          rows={st.ops_clock}
+          rowKey={(r) => r.activity}
+          maxHeight={420}
+        />
+        <p className="muted" style={{ fontSize: 12 }}>
+          Induct ends {String(st.site_profile.induct_end ?? "—")}: {String(st.site_profile.sequencing_minutes ?? "—")} minutes of
+          sequencing (every package gets a driver and route code) before pick &amp; stage. Dispatch waves are{" "}
+          {String(st.site_profile.wave_minutes ?? "—")}-minute windows.
+        </p>
+        <DataUpdated />
+      </Card>
+      <Card title="Site profile (read-only)">
+        <dl className="settings-kv" data-testid="site-profile">
+          {Object.entries(st.site_profile).map(([k, v]) => (
+            <div key={k}>
+              <dt>{label(k)}</dt>
+              <dd className="tabular">{fmtVal(v)}</dd>
+            </div>
+          ))}
+        </dl>
+      </Card>
+    </div>
+  );
+}
+
+function Breaks({ st }: { st: SettingsView }) {
+  const paid = st.breaks.filter((b) => b.category === "Paid").reduce((a, b) => a + b.minutes, 0);
+  const unpaid = st.breaks.filter((b) => b.category === "Unpaid").reduce((a, b) => a + b.minutes, 0);
+  return (
+    <Card title="Break schedule (read-only)">
+      <DataTable
+        testId="breaks-table"
+        columns={[
+          { key: "break", label: "Break" },
+          { key: "category", label: "Category", render: (b) => <Pill value={b.category === "Paid" ? "running" : "neutral"} label={b.category} /> },
+          { key: "start", label: "Start", num: true },
+          { key: "end", label: "End", num: true },
+          { key: "minutes", label: "Minutes", num: true },
+          { key: "prov", label: "Provenance", render: () => <ProvenanceBadge status={provKind(st.provenance.breaks)} /> },
+        ]}
+        rows={st.breaks}
+        rowKey={(b) => `${b.break}-${b.start}`}
+        maxHeight={320}
+      />
+      <p className="muted" style={{ fontSize: 12 }}>
+        {paid} paid and {unpaid} unpaid break minutes per shift. Unpaid breaks are excluded from show hours.
+      </p>
+      <DataUpdated />
+    </Card>
+  );
+}
+
+function WipSettings({ st }: { st: SettingsView }) {
+  const readOnly = Object.entries(st.values).filter(
+    ([k]) => !st.editable.includes(k) && k !== "breaks" && k !== "indirect_hc_rules",
+  );
+  return (
+    <div className="stack">
+      <Card title="WIP settings">
+        <table className="ladder" data-testid="wip-settings">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th className="num">Current</th>
+            </tr>
+          </thead>
+          <tbody>
+            {st.wip_settings.map((w) => (
+              <tr key={w.metric}>
+                <td>{w.metric}</td>
+                <td className="num tabular">{fmtVal(w.current)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
+      <Card title="Editable thresholds">
+        <Editor st={st} />
+      </Card>
+      <Card title="Other metric settings (read-only)">
+        <DataTable
+          columns={[
+            { key: "k", label: "Setting", value: (r) => label(r[0]) },
+            { key: "v", label: "Value", num: true, value: (r) => fmtVal(r[1]) },
+            { key: "p", label: "Provenance", render: (r) => <ProvenanceBadge status={provKind(st.provenance[r[0]])} /> },
+          ]}
+          rows={readOnly}
+          rowKey={(r) => r[0]}
+          maxHeight={360}
+        />
+        <DataUpdated />
+      </Card>
+    </div>
+  );
+}
+
+function IndirectHc({ st }: { st: SettingsView }) {
+  return (
+    <Card title="Indirect headcount rules">
+      <DataTable
+        testId="indirect-hc"
+        columns={[
+          { key: "process", label: "Process" },
+          { key: "rule", label: "Rule" },
+          {
+            key: "prov",
+            label: "Provenance",
+            render: () => (
+              <>
+                <ProvenanceBadge status={provKind(st.provenance.indirect_hc_rules)} />{" "}
+                <span className="muted">{st.provenance.indirect_hc_rules}</span>
+              </>
+            ),
+          },
+        ]}
+        rows={st.indirect_hc}
+        rowKey={(r) => r.process}
+        empty="No indirect headcount rules."
+      />
+      <p className="muted" style={{ fontSize: 12 }}>
+        Indirect roles (e.g. pushers) are planned from direct headcount by these ratios.
+      </p>
+      <DataUpdated />
+    </Card>
   );
 }
 

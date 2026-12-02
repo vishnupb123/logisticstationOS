@@ -528,6 +528,612 @@ def fingers(tw: StationOpsTwin) -> Analysis:
     )
 
 
+def departures(tw: StationOpsTwin) -> Analysis:
+    """Swipe to finish = departure (owner-described, 2026-11-18)."""
+    tol = tw.config.dispatch.otd_tolerance_minutes * 60
+    now = tw.env.now
+    left = [r for r in tw.routes if r.left_at is not None]
+    on_time = [
+        r for r in left if r.departed_at is not None and r.departed_at <= r.planned_depart + tol
+    ]
+    pending = [r for r in left if r.swipe_pending]
+    late_swipe = [
+        r
+        for r in left
+        if r.departed_at is not None
+        and r.departed_at - r.left_at > 60
+        and r.departed_at > r.planned_depart + tol
+    ]
+    head = (
+        f"{len(on_time)} of {len(left)} routes that left the yard swiped to finish within their "
+        f"wave. A route counts as departed only when its driver has scanned every cart and "
+        f"swiped to finish; until then it stays staged, and after its "
+        f"{tw.config.dispatch.wave_minutes:.0f}-min wave ends it is a late departure (OTD)."
+    )
+    if pending:
+        head += f" {len(pending)} van(s) are out with no swipe yet."
+    lines = [
+        f"{r.route_id} (wave {r.wave + 1}, {clock(r.wave_start / 60)}–{clock(r.planned_depart / 60)}): "
+        f"left {clock(r.left_at / 60)}, "
+        + (
+            f"no swipe yet ({(now - r.left_at) / 60:.0f} min)"
+            if r.swipe_pending
+            else f"swiped {clock(r.departed_at / 60)}"
+        )
+        + (" — reminded" if r.swipe_reminded_at is not None else "")
+        for r in (pending + late_swipe)[:12]
+    ]
+    sections = [
+        Section(title="Left the yard without swiping to finish", lines=lines or ["none"]),
+    ]
+    dec = decisions(tw, {"notify_swipe_finish"})
+    if dec:
+        sections.append(Section(title="What was done", lines=dec[-8:]))
+    todo = [f"remind {r.route_id}'s driver to swipe to finish" for r in pending[:6]]
+    if todo:
+        sections.append(Section(title="What to do now", lines=todo))
+    return Analysis(
+        topic="departures",
+        title="Departures — swipe to finish",
+        headline=head,
+        sections=sections,
+        sources=[Source(kind="metric", title="Swipe-to-finish compliance / OTD")],
+    )
+
+
+def flow_balance(tw: StationOpsTwin) -> Analysis:
+    """Induct vs. stow flow and the loaders' levers (owner-described)."""
+    s = tw.config.settings
+    m = engine.compute(tw)
+    fb = m["flow_balance"]["inputs"]
+    ratio = m["flow_balance"]["value"]
+    wip = fb["stow_wip"]
+    head = (
+        f"Induct FPH {fb['induct_fph']:,} vs Stow FPH {fb['stow_fph']:,}"
+        + (f" (ratio {ratio:.2f})" if ratio is not None else "")
+        + f"; Stow WIP {wip} min against the {s.stow_wip_lower_min:g}–{s.stow_wip_upper_min:g} "
+        f"band. Loaders are on the {tw.induct_mix} mix at pace x{tw.induct_pace:g}; "
+        f"{len(tw.flow_actions)} flow-balance ask(s) to the loaders today."
+    )
+    how = [
+        "Induct below stow (stowers waiting, WIP falling under the lower threshold): ask the "
+        "induct loaders to load more smalls than mediums/OVs — more packages per hour — and go "
+        "back to the regular mix once WIP is in band.",
+        "Induct above stow (WIP climbing over the upper threshold): ask the loaders to slow "
+        "down; stopping a belt is the last resort — it is a downtime stop and costs induct time "
+        "downstream.",
+    ]
+    acts = [
+        f"{a['clock']}: {a['action'].replace('_', ' ')} — {a['detail']} (WIP {a['wip']} min)"
+        for a in tw.flow_actions[-10:]
+    ]
+    return Analysis(
+        topic="flow_balance",
+        title="Flow balance (induct vs. stow)",
+        headline=head,
+        sections=[
+            Section(title="How the floor balances flow", lines=how),
+            Section(title="What was done", lines=acts or ["No flow-balance asks yet today."]),
+        ],
+        sources=[Source(kind="metric", title="Flow balance / Stow WIP")],
+    )
+
+
+def noncon(tw: StationOpsTwin) -> Analysis:
+    v = stow_v2(tw)["nc"]
+    k = tw.counters
+    head = (
+        f"{k['inducted_nc']:,} non-conveyable package(s) inducted on the NC flexi belt today; "
+        f"{v['cage']} waiting in the NC cage. Non-conveyables (heavy, bulky or unsuitable for "
+        "the belt) are inducted by hand, sorted in the cage by cluster and zone range, and "
+        "stowed manually."
+    )
+    return Analysis(
+        topic="noncon",
+        title="Non-conveyables (NC)",
+        headline=head,
+        sections=[
+            Section(
+                title="NC cage by zone range",
+                lines=[f"{z}: {n}" for z, n in sorted(v["by_zone_range"].items())] or ["empty"],
+            ),
+            Section(title="NC stowers", lines=v["stowers"] or ["none on the floor"]),
+        ],
+        sources=[Source(kind="metric", title="NC line / NC cage")],
+    )
+
+
+def aisles(tw: StationOpsTwin) -> Analysis:
+    v = stow_v2(tw)
+    aps = v["aisles_per_stower"]
+    rule = v["aisle_rule"]
+    head = (
+        f"{len(v['aisles'])} active aisles, {len(v['stow_assignment'])} stowers"
+        + (f" — {aps:.1f} aisles per stower" if aps else "")
+        + f" (rule: {rule['max']}, at least {rule['min']}). Two facing zones share an aisle and "
+        "its hamper (e.g. B1 + B2); cluster B runs as two parallel sides, B1–B34 and B35–B68."
+    )
+    busiest = sorted(v["aisles"], key=lambda a: -a["hamper"])[:6]
+    return Analysis(
+        topic="aisles",
+        title="Aisles & stower coverage",
+        headline=head,
+        sections=[
+            Section(
+                title="Fullest hampers",
+                lines=[
+                    f"{a['aisle']} ({a['side']}): {a['hamper']} waiting, stowers "
+                    f"{', '.join(a['stowers']) or '—'}"
+                    for a in busiest
+                ],
+            ),
+            Section(
+                title="Assignments",
+                lines=[
+                    f"{x['login']}: {', '.join(x['aisles'])}" for x in v["stow_assignment"][:12]
+                ],
+            ),
+        ],
+        sources=[Source(kind="plan", title="Stow assignment")],
+    )
+
+
+def fast_start(tw: StationOpsTwin) -> Analysis:
+    fs = tw.fast_start()
+    win = tw.config.settings.fast_start_minutes
+    head = (
+        f"Induct fast start: {fs['met']} of {fs['total']} belt(s) inducted their first package "
+        f"within {win:.0f} min of induct start ({clock(tw.config.induct.start_minute)})."
+        if fs["total"]
+        else f"Induct starts at {clock(tw.config.induct.start_minute)}; each belt has "
+        f"{win:.0f} min to induct its first package."
+    )
+    return Analysis(
+        topic="fast_start",
+        title="Induct fast start",
+        headline=head,
+        sections=[
+            Section(
+                title="By belt",
+                lines=[
+                    f"{r['line']}: first package {r['first_scan'] or '—'}"
+                    + (f" (+{r['minutes_after_start']} min)" if r["minutes_after_start"] else "")
+                    + f" — {r['status']}"
+                    for r in fs["lines"]
+                ]
+                or ["induct has not started"],
+            )
+        ],
+        sources=[Source(kind="metric", title="Induct fast start")],
+    )
+
+
+def sequencing(tw: StationOpsTwin) -> Analysis:
+    c = tw.config
+    req, done = tw.sequencing_requested_at, tw.sequenced_at
+    head = (
+        f"Induct ends at {clock(tw.induct_end / 60)}: the supervisor then requests sequencing — "
+        "every package gets a driver and a route code and the wave plan is built — and pick & "
+        f"stage starts at {clock(tw.cutoff / 60)} ({c.cycle.sequencing_minutes:.0f} min later)."
+    )
+    lines = [
+        f"sequencing requested {clock(req / 60)}" if req is not None else "not requested yet",
+        f"sequencing done / pick & stage started {clock(done / 60)}"
+        if done is not None
+        else "pick & stage not started yet",
+        f"stowers drain the buffer until {clock(tw.drain_deadline() / 60)}",
+    ]
+    if tw.cutoff_extension_minutes:
+        lines.append(f"induct extended {tw.cutoff_extension_minutes:.0f} min (sequencing later)")
+    return Analysis(
+        topic="sequencing",
+        title="Induct end, sequencing and pick start",
+        headline=head,
+        sections=[Section(title="Today", lines=lines)],
+        sources=[Source(kind="plan", title="OPS clock")],
+    )
+
+
+def trip(tw: StationOpsTwin, text: str = "") -> Analysis | None:
+    from app.simulation.station_ops.tracking import trip_tracking
+
+    m = re.search(r"\b(lh-[a-z0-9]+)\b", text.lower())
+    if not m:
+        return None
+    t = trip_tracking(tw, m.group(1).upper())
+    if t is None:
+        return None
+    head = (
+        f"{t['trip_id']} from {t['origin']}: {t['status']}"
+        + (f" at {t['location']}" if t["location"] else "")
+        + f", ETA {t['eta']}"
+        + (f" ({t['known_delay_minutes']:.0f} min late)" if t["known_delay_minutes"] else "")
+        + f"; {t['volume']} packages in {t['containers']} container(s)."
+    )
+    return Analysis(
+        topic="trip",
+        title=f"Trip {t['trip_id']}",
+        headline=head,
+        sections=[
+            Section(
+                title="Stops",
+                lines=[
+                    f"{x['from']} → {x['to']} ({x['mode']}): planned {x['planned_depart']}–"
+                    f"{x['planned_arrive']}, expected {x['expected_depart']}–{x['expected_arrive']}"
+                    for x in t["legs"]
+                ],
+            ),
+            Section(
+                title="Weather on the route (forecast · prediction)",
+                lines=[a["text"] for a in t["weather"]["alerts"]]
+                + ([f"delay risk: {t['weather']['risk']['text']}"] if t["weather"]["risk"] else [])
+                or ["no weather on the remaining route"],
+            ),
+            Section(
+                title="Timeline",
+                lines=[
+                    f"{e['clock']} {e['event']} @ {e['place']}"
+                    + (f" ({e['duration_minutes']} min)" if e["duration_minutes"] else "")
+                    for e in t["timeline"][-10:]
+                ]
+                or ["no events yet"],
+            ),
+        ],
+        sources=[Source(kind="truckfile", title=f"Trip {t['trip_id']} (announced ETA)")],
+    )
+
+
+def weather(tw: StationOpsTwin, text: str = "") -> Analysis:
+    """Weather updates & forecast for the linehaul network (synthetic model)."""
+    from app.simulation.station_ops.tracking import trips_overview
+    from app.simulation.station_ops.weather import weather_view
+
+    w = weather_view(tw, 12)
+    st_now = w["station"]["now"]
+    at_risk = [
+        t
+        for t in trips_overview(tw, "today")
+        if t["weather_risk"] and t["status"] not in ("Arrived", "In Yard", "Unloading", "Cancelled")
+    ]
+    worst_x = max(
+        w["crossings"], key=lambda x: (x["worst"]["risk_severity"], x["worst"]["wave_m"] or 0)
+    )
+    head = (
+        f"At the station now: {st_now['condition'].lower()}, wind {st_now['wind_kph']} km/h "
+        f"(gusts {st_now['gust_kph']}). Worst crossing in the next 12 h: {worst_x['crossing']} — "
+        f"{(worst_x['worst']['sea_state'] or '').lower()} sea, waves {worst_x['worst']['wave_m']} m "
+        f"at {worst_x['worst']['clock']} ({worst_x['worst']['sailing_risk'].lower()}). "
+        f"{len(at_risk)} inbound linehaul(s) with weather risk on their route."
+    )
+    station = [
+        f"{h['clock']}: {h['condition'].lower()}, {h['temp_c']}°C, wind {h['wind_kph']}/"
+        f"{h['gust_kph']} km/h, rain {h['rain_mm_h']} mm/h"
+        for h in w["station"]["hourly"][2::3]
+    ]
+    xs = [
+        f"{x['crossing']}: now {(x['now']['sea_state'] or '').lower()} ({x['now']['wave_m']} m, "
+        f"{x['now']['sailing_risk'].lower()}); worst {x['worst']['wave_m']} m at "
+        f"{x['worst']['clock']}; next sailings {', '.join(x['next_sailings']) or '—'}"
+        for x in w["crossings"]
+    ]
+    trips = [
+        f"{t['trip_id']} ({t['origin']}, ETA {t['eta']}): {t['weather_risk']['text']}"
+        + (f" — {t['alerts'][0]['text']}" if t["alerts"] else "")
+        for t in at_risk
+    ] or ["no inbound linehaul has weather on its remaining route"]
+    return Analysis(
+        topic="weather",
+        title="Weather updates & forecast",
+        headline=head,
+        sections=[
+            Section(title="Station forecast", lines=station),
+            Section(title="Ferry crossings", lines=xs),
+            Section(title="Linehauls at risk (prediction · proposed heuristic)", lines=trips),
+            Section(title="Warnings", lines=[x["text"] for x in w["warnings"]] or ["none"]),
+        ],
+        sources=[Source(kind="forecast", title="Synthetic weather model (not a live forecast)")],
+    )
+
+
 def status_counts(tw: StationOpsTwin) -> dict[str, int]:
     t = st.tree(tw, by="cycle")
     return {g["group"]: sum(g[c] for c in t["columns"]) for g in t["groups"]}
+
+
+# --- v2.3: who does what, TPH, wave progress ------------------------------------------------
+
+
+def who_does_what(tw: StationOpsTwin) -> Analysis:
+    """What the agents do on their own, what needs approval, and what only
+    people on the floor can do — plus the floor instructions open now."""
+    from app.simulation.station_ops.action_policy import table
+
+    rows = table()
+    by = {c: [r for r in rows if r["class"] == c] for c in ("auto", "system", "floor")}
+    ft = tw.floor_tasks.view()
+    s = ft["summary"]
+    head = (
+        f"{len(by['auto'])} kinds of action the agents do on their own, {len(by['system'])} "
+        f"that need a person's approval, and {len(by['floor'])} physical ones that only people "
+        f"on the floor can do. Floor instructions today: {s['to_do']} to do, {s['done']} done, "
+        f"{s['expired']} expired; effect seen after {s['effect_seen']}, not seen after "
+        f"{s['effect_not_seen']}."
+    )
+    open_ = [
+        f"{t['id']} {t['title']} (since {t['created_clock']})" for t in tw.floor_tasks.open_items()
+    ]
+    checked = [
+        f"{t['id']} {t['title']}: {t['verify']['label']} {t['verify']['before']} → "
+        f"{t['verify']['after']} ({'effect seen' if t['verify']['result'] == 'seen' else 'not seen'})"
+        for t in tw.floor_tasks.items
+        if (t.get("verify") or {}).get("result") in ("seen", "not_seen")
+    ][-6:]
+    return Analysis(
+        topic="who_does_what",
+        title="Who does what: agents, approvals and the floor",
+        headline=head,
+        sections=[
+            Section(
+                title="On their own (no approval — nothing is lost if wrong)",
+                lines=[r["label"] for r in by["auto"]],
+            ),
+            Section(
+                title="Needs approval (a change to a plan or a system)",
+                lines=[f"{r['label']} ({r['system']})" for r in by["system"]],
+            ),
+            Section(
+                title="Physical — approved, then done on the floor before the record changes",
+                lines=[f"{r['label']}: {r['steps']}" for r in by["floor"]],
+            ),
+            Section(title="Floor instructions open now", lines=open_ or ["none"]),
+            Section(
+                title="Effect checks (observation, not proof of cause)",
+                lines=checked or ["none yet"],
+            ),
+        ],
+        sources=[Source(kind="policy", title="Action policy (ADR-0009 amendment, 2026-12-01)")],
+    )
+
+
+def tph(tw: StationOpsTwin) -> Analysis:
+    """TPH and sortation headcount from today's numbers (the calculator)."""
+    from app.simulation.station_ops import calculators as calc
+
+    d = calc.defaults(tw)
+    out = calc.tph_calc(calc.TphIn(**d["tph"]))
+    head = (
+        f"TPH {out['tph']} = volume {d['tph']['volume']:,.0f} ÷ {out['total_hours']} total hours; "
+        f"SPH {out['sph']} on {out['direct_hours']} direct hours. Sortation needs "
+        f"{out['sort_hc_required']} heads over a {d['tph']['sort_window_hours']} h sort window."
+    )
+    return Analysis(
+        topic="tph",
+        title="TPH & sortation headcount (calculator)",
+        headline=head,
+        sections=[
+            Section(
+                title="Headcount by task (volume share ÷ rate × window)",
+                lines=[
+                    f"{t['task']}: {t['hc']} → {t['hc_required']} (rate {t['rate']:g}/h, "
+                    f"{t['share']} volume)"
+                    for t in out["tasks"]
+                ],
+            ),
+            Section(
+                title="Hours",
+                lines=[
+                    f"{s['group']}: {s['staff']:g} × {s['hours_each']:g} h = {s['hours']} h"
+                    for s in out["staff"]
+                ]
+                + [f"VET (+) / VTO (−): {out['vet_vto_hours']:g} h"],
+            ),
+            Section(title="Targets (proposed)", lines=[t["meaning"] for t in out["targets"]]),
+        ],
+        sources=[
+            Source(kind="calculator", title="Calculators → TPH & headcount (editable defaults)")
+        ],
+    )
+
+
+def wave_progress(tw: StationOpsTwin) -> Analysis:
+    """Pick & stage progress per wave: capacity vs work, at risk or not."""
+    from app.simulation.station_ops import calculators as calc
+
+    waves = calc.waves_progress(tw)
+    risky = [w for w in waves if w["at_risk"] and not w["done"]]
+    head = f"{len(risky)} of {len(waves)} waves at risk" + (
+        f": wave {risky[0]['wave'] + 1} is short {abs(risky[0]['difference_minutes']):g} "
+        f"picker-minutes (~{risky[0]['routes_at_risk']} route(s) at risk; "
+        f"{risky[0]['heads_needed']} heads needed vs {risky[0]['inputs']['staging_hc']})."
+        if risky
+        else " — every wave fits in the time left."
+    )
+    return Analysis(
+        topic="wave_progress",
+        title="Pick & stage progress by wave",
+        headline=head,
+        sections=[
+            Section(
+                title="Per wave (capacity = heads × minutes left; work = pick lists × RCT)",
+                lines=[
+                    f"Wave {w['wave'] + 1}: {w['inputs']['staging_hc']} heads × "
+                    f"{w['inputs']['minutes_remaining']:g} min = {w['capacity_minutes']:g} vs "
+                    f"{w['inputs']['pick_lists']} lists × {w['inputs']['rct_minutes']:g} = "
+                    f"{w['required_minutes']:g} → "
+                    + (
+                        "done"
+                        if w["done"]
+                        else f"AT RISK ({w['routes_at_risk']} routes)"
+                        if w["at_risk"]
+                        else f"ok ({w['routes_ahead']:g} routes ahead)"
+                    )
+                    for w in waves
+                ],
+            ),
+        ],
+        sources=[Source(kind="calculator", title="Calculators → Pick & stage progress")],
+    )
+
+
+# --- v2.4: missing parcels, the PM shift, the next-shift pack -----------------------------
+
+
+def missing_parcels(tw: StationOpsTwin) -> Analysis:
+    """Stow-buffered dwell, missing parcels and where to search."""
+    v = tw.dwell.view()
+    sm = v["summary"]
+    head = (
+        f"{sm['flagged']} parcel(s) went missing today (stow buffered {v['threshold_minutes']:g}+ "
+        f"min): {sm['missing_open']} still missing, {sm['found']} found by a bag search "
+        f"({sm['found_first_search']} first time), {sm['stowed_late']} were only late in the "
+        f"hamper, {sm['left_with_wrong_route']} left in another route's bag. "
+        f"{v['stow_buffered_now']} parcel(s) stow buffered now (oldest {v['oldest_minutes']:g} min)."
+    )
+    open_lines = []
+    for r in v["items"]:
+        if "locator" not in r:
+            continue
+        loc = r["locator"]
+        top = ", ".join(f"{c['bag']} {c['probability']:.0%}" for c in loc["candidates"][:4])
+        open_lines.append(
+            f"{r['id']} {r['tracking_id']} ({r['aisle']}, in hamper since {r['hamper_clock']}): "
+            f"search {', '.join(r['recommended_bags'])} first — {top}; {loc['bags_to_80']} "
+            f"bag(s) cover 80 % vs {loc['bags_in_aisle']} in the aisle"
+        )
+    done = [
+        f"{r['id']} {r['tracking_id']}: {r['resolution'] or r['status']}"
+        for r in v["items"]
+        if "locator" not in r
+    ][:8]
+    return Analysis(
+        topic="missing_parcels",
+        title="Missing parcels (stow buffered) and where to look",
+        headline=head,
+        sections=[
+            Section(title="How a parcel goes missing", lines=v["how"]),
+            Section(title="Missing now — most likely bags", lines=open_lines or ["none"]),
+            Section(title="Resolved today", lines=done or ["none"]),
+            Section(
+                title="How the bags are ranked",
+                lines=[
+                    "The parcels that dropped into the same hamper just before it were "
+                    "picked up in the same handful; each one's bag is a candidate, weighted "
+                    "by how close it was in the hamper (proposed heuristic).",
+                    "Searching is physical: approving it issues a floor instruction, and "
+                    "the record changes when it is done on the floor.",
+                ],
+            ),
+        ],
+        sources=[Source(kind="process", title="Stow-buffered dwell (owner-described, 2026-12-02)")],
+    )
+
+
+def pm_shift(tw: StationOpsTwin) -> Analysis:
+    """The PM associate, trucks in the yard with their GTDR, and the handover."""
+    v = tw.pm.view()
+    a = v["associate"]
+    on = v["on_site"]
+    trucks = v["trucks"]
+    head = (
+        f"On site now: {on['supervisors']} supervisor(s), {on['managers']} manager(s), "
+        f"{on['pm_associates']} PM associate. The PM associate ({a['login']}, {a['shift']}) is "
+        f"{(a['task_detail'] or a['task']).replace('_', ' ')}. {len(trucks)} yard truck(s) today: "
+        + ", ".join(
+            f"{t['type_label'].split(' (')[0]} {t['eta_clock']} ({t['status'].replace('_', ' ')})"
+            for t in trucks
+        )
+        + "."
+    )
+    gt = []
+    for t in trucks:
+        for g in t["gtdr_records"]:
+            if not g:
+                continue
+            ph = "; ".join(
+                f"{p['phase']} {p['status']}" + (f" {p['done_clock']}" if p["done_clock"] else "")
+                for p in g["phases"]
+            )
+            gt.append(f"{g['gtdr_id']} {t.get('trip_id') or t['trailer']} ({g['direction']}): {ph}")
+    return Analysis(
+        topic="pm_shift",
+        title="PM shift: yard, GTDR and close-down",
+        headline=head,
+        sections=[
+            Section(
+                title="GTDR (outside → inside arriving, inside → outside leaving)",
+                lines=gt or ["no trucks yet"],
+            ),
+            Section(
+                title="PM associate's work",
+                lines=[
+                    f"{c['label']}: {c['done']}/{c['total']} ({c['when']})" for c in v["chores"]
+                ],
+            ),
+            Section(title="Handed over to the next shift", lines=v["handover"] or ["nothing"]),
+            Section(
+                title="Leaders",
+                lines=[
+                    f"{s['shift']} {s['start']}–{s['end']}: {s['supervisors']} supervisor(s), "
+                    f"{s['managers']} manager(s)"
+                    + (f", {s['associates']} associate" if s["associates"] else "")
+                    for s in v["leaders"]
+                ],
+            ),
+        ],
+        sources=[Source(kind="process", title="PM shift (owner-described, 2026-12-02)")],
+    )
+
+
+def next_shift(tw: StationOpsTwin) -> Analysis | None:
+    """The next-shift pack in words."""
+    from app.simulation.station_ops.next_shift import pack
+
+    if tw.closeout.plan is None:
+        return None
+    p = pack(tw)
+    v = p["volume"]
+    calc = p["calculators"] or {}
+    tph = (calc.get("tph") or {}).get("result", {})
+    head = (
+        f"Next shift {p['date']}: OFD {v['ofd_volume']:,} parcels "
+        f"({v['already_on_floor'] + v['arrived_on_trailer']:,} already here, "
+        f"{v['linehaul_at_risk']:,} at risk of arriving late). Plan v{p['plan_version']} is "
+        f"{p['plan_status']}; planned TPH {tph.get('tph', '—')}. {len(p['risks'])} risk(s), "
+        f"{sum(1 for r in p['risks'] if r['severity'] == 'high')} high. The full pack is a PDF "
+        "on the Next shift page."
+    )
+    return Analysis(
+        topic="next_shift",
+        title="The next shift",
+        headline=head,
+        sections=[
+            Section(
+                title="Risks and mitigations",
+                lines=[
+                    f"[{r['severity']}] {r['risk']}: {r['detail']} → {r['mitigation']}"
+                    for r in p["risks"]
+                ]
+                or ["none"],
+            ),
+            Section(
+                title="Trucks still to come",
+                lines=[
+                    f"{t['trip_id']} {t['eta']} {t['units']:,} — {t['status']}"
+                    for t in p["trucks_to_come"][:10]
+                ]
+                or ["none"],
+            ),
+            Section(
+                title="Pick & stage by wave (planned pickers)",
+                lines=[
+                    f"wave {w['wave']} (stage by {w['stage_by']}): "
+                    + (f"at risk by {w['routes_at_risk']} route(s)" if w["at_risk"] else "ok")
+                    for w in calc.get("progress", [])
+                ]
+                or ["not computed"],
+            ),
+        ],
+        sources=[
+            Source(kind="plan", title=f"Next-shift pack, truckfile v{p['truckfile_version']}")
+        ],
+    )

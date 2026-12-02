@@ -151,12 +151,53 @@ All six return **503** if the dbt pipeline hasn't been run against the configure
 - `PATCH /runtime/sessions/{id}/settings` `{stow_wip_lower_min?, stow_wip_upper_min?, stow_wip_compliance_target?, induct_dwell_minutes?}` returns 422 if the values are invalid or the field is not editable.
 - `POST /runtime/sessions/{id}/work-items/{item_id}/complete|dismiss`. A `REC-<id>` item approves or dismisses that agent recommendation.
 - `GET /runtime/sessions/{id}/packages?group=&status=&column=&by=cycle|window` lists every package behind a status-tree count (`count == len(items)`).
+- `GET /runtime/sessions/{id}/trips?day=today|tomorrow|all` returns `{day, trips, map}` (v2.1). `trips` lists the truckfile's linehauls with status, lat/lon position, leg paths, ETA and known delay. `map` holds the fictional facilities, the basemap tile URL and the attribution.
+- `GET /runtime/sessions/{id}/trips/{trip_id}` returns one trip's tracking view: legs, stops, timeline and a synthetic map, laid out from the *announced* ETA only. Returns 404 for an unknown trip.
+  - v2.2: each trip (overview and detail) also carries `alerts` (weather, sea state, delay with a reason code, cancelled, needed-by), `next_stops`, `distance_km`, `duration`, `needed_by` (induct end, proposed), `detached_trailer` and `weather_risk` (a `prediction`, `proposed` heuristic). The detail adds per-stop `arrival` / `departure` (actual or ETA, source tag A/M/Y, early/late delta), `handling`, `dock`, `tractor`/`trailer`, `load` (packages, kg, m³) and `weather` at the stop; plus `details` (contract, carrier, tender status, operator type, transport plan, facility sequence, ferry booking, drivers, manifest, documents — all synthetic) and `weather` (`risk`, `worst`, `alerts`).
+- `GET /runtime/sessions/{id}/weather?hours=3..24` (v2.2, default 12) returns the synthetic weather updates & forecast: `station` and `places[]` (now + hourly), `crossings[]` (sea state, wave height and sailing risk every 3 h, next sailings), `steps[]` (weather systems on the map now and every 3 h ahead), `warnings[]`, the proposed `thresholds` and a `note`. Not a live forecast.
+- New v2.1 levers on `POST /runtime/sessions/{id}/actions`: `induct_mix` (target `smalls`|`regular`), `pace_induct` (`slow`|`normal`) and `pause_belt` (target line, amount minutes ≤ 30). `notify_swipe_finish` now reminds drivers whose van left without a swipe to finish (target route optional).
 - `GET /runtime/sessions/{id}/report` returns the shift report (metrics, DEA/OTD analyses with replay impact, cycle actions, work items, tomorrow). It is flagged `simulated: true`.
 - `GET /runtime/sessions/{id}/search?q=` handles bulk package IDs (space/comma separated), container IDs (`GAYLORD_…`, `PALLET_…`, with timeline) and associate activity timelines.
 - **New action kinds** (bounded by `LEVER_LIMITS`):
   - `force_induct` (≤30 min), `change_cycle`, `enable_cycle` (≤8 h);
   - `rebalance_finger`, `approve_damaged`, `watch_trip`;
   - `post_opportunity` (≤12 HC, `target` VET|VTO, `params.frame`), `close_window`, `rerun_rotation`.
+
+### `/runtime` v2.3 additions (2026-12-01, ADR-0009 amendment): who does what
+
+- `GET /runtime/action-policy` lists every action kind with `class` (`auto` | `system` | `floor`), the owning `system`, a plain `label`, `needs_approval`, the physical `steps` (floor) and the `verify` check (metric, direction).
+- **Floor actions wait for the floor.** `POST /runtime/sessions/{id}/actions` with a floor kind (e.g. `induct_mix`, `move_associates`, `swap_associates`, `pause_belt`) does **not** change the record. It returns `{…, "floor": true, "effect": "floor instruction FL-00n issued: …"}` and opens a work item of kind `floor_action`.
+  - `POST /runtime/sessions/{id}/floor-tasks/{FL-n}/done` marks it done on the floor and applies it. Completing the `floor_action` work item does the same. Returns 409 if it is not open.
+  - Approving an agent recommendation (`/recommendations/{id}/approve`) applies its system/auto part and issues floor instructions for the rest. The action's status becomes `on_floor` (with `floor_tasks: [FL-…]`) until they are all done, then `applied`.
+- State `views.floor_tasks` = `{items[], summary{to_do, done, expired, effect_seen, effect_not_seen}, sla_minutes, verify_after_minutes}`. Each item has a `verify` block: `{metric, before, after, check_clock, result: waiting|seen|not_seen}`.
+- Agent actions add `from_chat` (chat goals are always pending recommendations) and `floor_tasks`.
+- **New action kinds:**
+  - `swap_associates` (floor, `params.out`/`params.in` logins);
+  - `refresh_truckfile` (auto, hourly by the agents);
+  - `approve_plan` (system).
+- **Associates:**
+  - `GET /runtime/sessions/{id}/associates` returns `{rows[], status_counts, station_avg_uph, tasks, governance}`. Each row has its status today (`on_floor|off_shift|vet|vto|absent`), this shift by task (hours, units, UPH), history by task and its ratio to that history.
+  - `GET …/associates/{login}` returns their previous shifts. History is synthetic and display-only.
+- **Calculators** (pure, validated with 422):
+  - `POST /runtime/calculators/tph`, `/pick-headcount`, `/pick-progress`;
+  - `GET /runtime/sessions/{id}/calculators` returns defaults pre-filled from the live day, including per-wave progress.
+- **Shift plan:**
+  - `GET /runtime/sessions/{id}/shift-plan` returns `{tomorrow, truckfile_version, truckfile_refreshes, plan, history, pdf_ready}`. The plan carries `status` (`draft` | `approved`), `options` (lean/balanced/safe, `recommended`, `why`) and `offers_recommended`.
+  - `POST …/shift-plan/approve` returns 409 if the plan is already approved or there is none.
+  - `GET …/shift-plan.pdf` downloads the PDF (`reportlab`). Returns 409 before the evening plan exists.
+
+### `/runtime` v2.4 additions (2026-12-02): PM shift, missing parcels, next-shift pack, report PDF
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/runtime/sessions/{id}/pm-shift` | Leaders on site and the rota, the PM associate (task, duties, utilisation), yard trucks with their GTDR records (two phases each, checklist, done time and by whom), chores, compactor / pallet trailer, handover |
+| GET | `/runtime/sessions/{id}/missing-parcels` | Stow-buffered dwell by aisle, missing parcels (60+ min stow buffered) with the bag locator (candidates, probability, cumulative, `bags_to_80` vs `bags_in_aisle`) and recommended bags |
+| POST | `/runtime/sessions/{id}/missing-parcels/{MP-n}/search` | Body `{"bags": [...]}` (≤ 12, `^[A-Z0-9/-]{1,16}$`; empty = recommended; `HAMPER` = hamper/floor). Issues a **floor instruction** (`search_bags`); the record changes when it is done on the floor. 404 unknown, 409 already resolved |
+| GET | `/runtime/sessions/{id}/next-shift` | The next-shift pack: volume sources, trucks to come / already here, plan, VET/VTO, rotation, the three calculators run for tomorrow, leaders, PM handover, risks with mitigations |
+| GET | `/runtime/sessions/{id}/next-shift.pdf` | The pack as a PDF (attachment); 409 before the final truckfile's plan exists |
+| GET | `/runtime/sessions/{id}/report.pdf` | The detailed shift report as a PDF (attachment) |
+
+`GET /report` also returns `missing_parcels` (summary) and `pm_shift` (`trucks`, `handover`). The final truckfile now builds tomorrow's plan straight away (a draft until approved); the manager's 18:00 build and 21:30 review rebuild it only if something changed.
 
 ## Interactive docs
 

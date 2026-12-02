@@ -4,6 +4,7 @@
 // labour plans, work groups, the hourly path matrix, VET/VTO opportunities
 // with sign-up windows and recommendations). Associate logins are synthetic.
 import { Fragment, useState } from "react";
+import { Link } from "react-router-dom";
 import { type AssociateRow, type LiveState, pctv } from "../../api/runtime";
 import type { InductAssoc, LaborPlanV2, Opportunity, PickAssoc, StowAssoc } from "../../api/runtimeV2";
 import { Card } from "../../components/Card";
@@ -24,7 +25,12 @@ export function Associates() {
   const [individual, setIndividual] = useState(false);
   return (
     <div>
-      <PageHeader eyebrow="Associate" title="Associates" badges={<DataSourceBadge kind="simulated" />}>
+      <PageHeader
+        eyebrow="Associate"
+        title="Associates"
+        badges={<DataSourceBadge kind="simulated" />}
+        actions={<Link className="button" to="/associates/performance">Performance vs own history →</Link>}
+      >
         Performance by process path for coaching and balancing — team aggregates by default. Synthetic associates; no
         real people or performance data.
       </PageHeader>

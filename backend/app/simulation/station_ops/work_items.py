@@ -57,6 +57,10 @@ KIND_MAP: dict[str, tuple[str, str, int, float]] = {
     "review_missing": ("Ops Updates", "Package summary", 2, 240),
     "review_lost": ("Ops Updates", "Package summary", 2, 240),
     "agent_recommendation": ("Ops Updates", "Agent", 2, 30),
+    # v2.3: a physical instruction waiting to be done on the floor, and a draft
+    # shift plan waiting for a person's approval
+    "floor_action": ("Ops Updates", "Floor", 1, 30),
+    "plan_approval": ("People", "Planning", 1, 240),
 }
 DEFAULT = ("Ops Updates", "Station", 3, 60)
 

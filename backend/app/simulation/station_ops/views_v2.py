@@ -14,15 +14,14 @@ from collections import Counter, defaultdict
 from app.simulation.station_ops import labor_plan as lp
 from app.simulation.station_ops import status as st
 from app.simulation.station_ops.metrics import SPECS
-from app.simulation.station_ops.model import StationOpsTwin, _u, clock
+from app.simulation.station_ops.model import NC_LINE, SMALL_SIZES, StationOpsTwin, _u, clock
 from app.simulation.station_ops.plan import PITCH_CHAPTERS
 
-SIZES = ("Small", "Medium", "Large")
+SIZES = ("EXTRA_SMALL", "SMALL", "MEDIUM", "LARGE", "HEAVY_BULKY_NON_CON")
 
 
 def _size(p) -> str:
-    u = _u("size", p.tracking_id)
-    return "Small" if u < 0.55 else "Medium" if u < 0.88 else "Large"
+    return p.size
 
 
 # --- receive -----------------------------------------------------------------------
@@ -213,24 +212,53 @@ def induct_v2(tw: StationOpsTwin) -> dict:
         }
     areas = []
     now = tw.env.now
-    for ln in range(1, tw.total_lines() + 1):
+    fast = {r["line"]: r for r in tw.fast_start()["lines"]}
+    start = tw.config.induct.start_minute * 60
+    lines = list(range(1, tw.total_lines() + 1))
+    if tw.config.labor.nc_inductors or tw.line_stats.get(NC_LINE):
+        lines.append(NC_LINE)
+    for ln in lines:
         ls = tw.line_stats[ln]
         recent = [t for t in tw._line_scan_times.get(ln, []) if t >= now - 3600]
         who = next(
-            (a for a in tw.assocs if a.present and a.role == "induct" and a.line == ln), None
+            (
+                a
+                for a in tw.assocs
+                if a.present and a.role in ("induct", "nc_induct") and a.line == ln
+            ),
+            None,
         )
+        # actual PPH over the belt's running time so far vs. its benchmark rate
+        ran_h = tw.belt_run_minutes(start / 60, min(now, tw.induct_end) / 60) / 60
+        ran_h -= tw.paused_minutes[ln] / 60
+        actual = ls["inducted"] / ran_h if ran_h > 0.05 else None
+        bench = tw.line_rate(ln)
+        name = tw.line_name(ln)
         areas.append(
             {
-                "line": tw.line_name(ln),
-                "type": "Automated" if tw.is_automated(ln) else "Manual",
+                "line": name,
+                "line_index": ln,
+                "type": "NC (flexi belt)"
+                if ln == NC_LINE
+                else "Automated"
+                if tw.is_automated(ln)
+                else "Manual",
                 "status": "Down" if tw.line_down(ln) else "Running" if who else "Unstaffed",
                 "down_reason": tw.line_down(ln),
                 "inductor": who.login if who else None,
-                "target_pph": tw.line_rate(ln),
+                "target_pph": bench,
+                "benchmark_pph": bench,
+                "actual_pph": round(actual) if actual is not None else None,
+                "pct_of_benchmark": round(actual / bench, 3) if actual and bench else None,
                 "pph_last_hour": len(recent),
                 "inducted": ls["inducted"],
                 "lost_hours": round(tw.gap_lost_s[ln] / 3600, 2),
                 "stops": tw.gap_stops[ln],
+                "downtime_dpmo": round(tw.gap_stops[ln] / ls["inducted"] * 1e6)
+                if ls["inducted"]
+                else None,
+                "paused_minutes": tw.paused_minutes[ln],
+                "fast_start": fast.get(name),
                 "no_read": ls["no_read"],
                 "multi_read": ls["multi_read"],
                 "misapplied_label": ls["misapplied_label"],
@@ -259,12 +287,37 @@ def induct_v2(tw: StationOpsTwin) -> dict:
             )
         if any(r["pending_induct"] for r in rows) or tw.trips[i].arrived_at is not None:
             containers.append({"linehaul": plan.trip_id, "containers": rows})
+    queued = tw.induct_q.items()
+    size_q = Counter(tw.pkgs[i].size for i in queued)
+    fs = tw.fast_start()
     return {
         "overall": overall,
         "areas": areas,
         "containers": containers,
         "noncon_queue": len(tw.noncon_q),
         "noncon_total": tw.counters["noncon"],
+        "nc_cage": len(tw.nc_stow_q),
+        "fast_start": {
+            "window_minutes": tw.config.settings.fast_start_minutes,
+            "met": fs["met"],
+            "lines": fs["total"],
+            "value": fs["value"],
+            "by_line": fs["lines"],
+        },
+        "flow": {
+            "induct_fph": round(tw.induct_fph()),
+            "stow_fph": round(tw.stow_fph()),
+            "stow_wip": None if tw.wip_minutes() is None else round(tw.wip_minutes(), 1),
+            "band": [
+                tw.config.settings.stow_wip_lower_min,
+                tw.config.settings.stow_wip_upper_min,
+            ],
+            "mix": tw.induct_mix,
+            "pace": tw.induct_pace,
+            "queue_by_size": {s: size_q.get(s, 0) for s in SIZES},
+            "smalls_waiting": sum(size_q.get(s, 0) for s in SMALL_SIZES),
+            "actions": tw.flow_actions[-12:],
+        },
     }
 
 
@@ -312,7 +365,7 @@ def stow_v2(tw: StationOpsTwin) -> dict:
     fingers = []
     total = max(1, tw.counters["inducted"])
     auto_down = all(tw.line_down(ln) for ln in range(1, tw.config.induct.automated_lines + 1))
-    hours = max(1 / 60, (min(now, tw.cutoff) / 60 - tw.config.induct.start_minute) / 60)
+    hours = max(1 / 60, (min(now, tw.induct_end) / 60 - tw.config.induct.start_minute) / 60)
     for cl in tw.config.sort.clusters:
         name = f"FINGER-{cl}"
         fs = tw.finger_stats[name]
@@ -336,7 +389,45 @@ def stow_v2(tw: StationOpsTwin) -> dict:
                 "avg_pph": round(fs["volume"] / hours) if fs["volume"] else 0,
             }
         )
-    return {"clusters": rows, "fingers": fingers}
+    # aisles: two facing zones share a hamper; each stower works 2–3 aisles
+    tw._assign_stowers()
+    by_aisle: dict[str, list[str]] = {}
+    for login, aisles in tw.stow_assignment.items():
+        for x in aisles:
+            by_aisle.setdefault(x, []).append(login)
+    aisle_rows = [
+        {
+            "aisle": x,
+            "zones": x.split("-"),
+            "side": tw.aisle_side.get(x),
+            "hamper": tw.stow_q.aisle_len(x),
+            "stowers": by_aisle.get(x, []),
+            "routes": sum(1 for r in tw.routes if r.aisle == x),
+        }
+        for x in tw.active_aisles()
+    ]
+    nc_by_side = Counter(
+        tw.zone_side.get(tw.routes[tw.pkgs[i].route].zone.split("-")[0], "?")
+        for i in tw.nc_stow_q.items()
+    )
+    lo, hi = tw.config.stow.aisles_per_stower
+    return {
+        "clusters": rows,
+        "fingers": fingers,
+        "aisles": aisle_rows,
+        "aisles_per_stower": tw.aisles_per_stower(),
+        "aisle_rule": {"min": lo, "max": hi},
+        "stow_assignment": [
+            {"login": k, "aisles": v} for k, v in sorted(tw.stow_assignment.items())
+        ],
+        "help_stows": tw.counters["stow_help"],
+        "nc": {
+            "cage": len(tw.nc_stow_q),
+            "by_zone_range": dict(nc_by_side),
+            "inducted": tw.counters["inducted_nc"],
+            "stowers": [a.login for a in tw.assocs if a.present and a.role == "nc_stow"],
+        },
+    }
 
 
 # --- plan vs actual --------------------------------------------------------------------
@@ -580,30 +671,52 @@ def shift_plan_v2(tw: StationOpsTwin) -> dict:
 def cycles_view(tw: StationOpsTwin) -> dict:
     c = tw.config
     on_floor = sum(1 for p in tw.pkgs if p.status == "rolled_over" and p.arrived_at is not None)
-    return {
-        "banner": (
+    sequencing = tw.induct_closed and not tw.pick_started
+    if tw.pick_started and not tw._forcing() and not tw.departures_done:
+        banner = (
             f"Pick has been started for {c.cycle.name}, so induct is blocked. Change the cycle, "
             "force-induct late volume, or enable the next cycle."
-            if tw.pick_started and not tw._forcing() and not tw.departures_done
-            else None
-        ),
+        )
+    elif sequencing and not tw._forcing():
+        banner = (
+            f"Induct finished for {c.cycle.name} — sequencing in progress (every package gets a "
+            f"driver and route code). Pick & stage starts at {clock(tw.cutoff / 60)}."
+        )
+    else:
+        banner = None
+    return {
+        "banner": banner,
+        "phase": "pick_stage"
+        if tw.pick_started
+        else "sequencing"
+        if tw.induct_closed
+        else "induct",
+        "induct_end": clock(tw.induct_end / 60),
+        "sequencing": {
+            "requested_at": clock(tw.sequencing_requested_at / 60)
+            if tw.sequencing_requested_at is not None
+            else None,
+            "done_at": clock(tw.sequenced_at / 60) if tw.sequenced_at is not None else None,
+            "minutes": c.cycle.sequencing_minutes,
+            "in_progress": sequencing,
+        },
         "cycles": [
             {
                 "cycle": c.cycle.name,
                 "assigned_node": c.station_code,
                 "force_induct": tw._forcing(),
                 "force_until": clock(tw.force_until / 60) if tw.force_until else None,
-                "active_until": clock(max(tw.cutoff, tw.force_until or 0) / 60),
+                "active_until": clock(max(tw.induct_end, tw.force_until or 0) / 60),
                 "dynamic_plan": c.cycle.dynamic_plan,
-                "induct_blocked": tw.pick_started and not tw._forcing(),
+                "induct_blocked": tw.induct_closed and not tw._forcing(),
             },
             {
                 "cycle": c.cycle.high_value_cycle,
                 "assigned_node": c.station_code,
                 "force_induct": False,
-                "active_until": clock(tw.cutoff / 60),
+                "active_until": clock(tw.induct_end / 60),
                 "dynamic_plan": False,
-                "induct_blocked": tw.pick_started,
+                "induct_blocked": tw.induct_closed,
             },
             {
                 "cycle": "NEXT_DAY",
@@ -651,13 +764,55 @@ def settings_view(tw: StationOpsTwin) -> dict:
             "induct_dwell_minutes": "documented",
             "reinduct_window_before_minutes": "documented",
             "reinduct_window_after_minutes": "documented",
-            "fast_start_minutes": "proposed",
-            "breaks": "proposed",
+            "fast_start_minutes": "documented (owner, 2026-11-18): 7 min to the first package",
+            "breaks": "site schedule (owner-described regular plan; peak season differs)",
             "indirect_allowance": "proposed",
+            "indirect_hc_rules": "site rule (observed); value proposed",
         },
+        # as on the station's Settings tabs: OPS clock, breaks, WIP settings, indirect HC
+        "ops_clock": [
+            {
+                "activity": row["activity"],
+                "scheduled": clock(row["minute"]) if row["minute"] is not None else None,
+                "current": clock(
+                    tw.induct_end / 60
+                    if row["activity"] in ("Induct end", "Sequencing")
+                    else tw.cutoff / 60
+                    if row["activity"] == "Pick & stage start"
+                    else (tw.induct_end / 60 + tw.config.stow.drain_minutes)
+                    if row["activity"] == "Stow end"
+                    else row["minute"]
+                )
+                if row["minute"] is not None
+                else None,
+            }
+            for row in tw.config.ops_clock()
+        ],
+        "breaks": [
+            {
+                "break": b.label,
+                "category": "Paid" if b.paid else "Unpaid",
+                "start": clock(b.start_minute),
+                "end": clock(b.start_minute + b.minutes),
+                "minutes": b.minutes,
+            }
+            for b in s.breaks
+        ],
+        "wip_settings": [
+            {"metric": "Stow WIP Compliance Target (%)", "current": s.stow_wip_compliance_target},
+            {"metric": "Stow WIP Upper (minutes)", "current": s.stow_wip_upper_min},
+            {"metric": "Stow WIP Lower (minutes)", "current": s.stow_wip_lower_min},
+        ],
+        "indirect_hc": [
+            {"process": k.replace("_", " ").title(), "rule": v.get("rule")}
+            for k, v in s.indirect_hc_rules.items()
+        ],
         "site_profile": {
             "sort_start": clock(tw.config.induct.start_minute),
+            "induct_end": clock(tw.config.induct_end_minute),
+            "sequencing_minutes": tw.config.cycle.sequencing_minutes,
             "pick_start": clock(tw.config.cycle.pick_start_minute),
+            "wave_minutes": tw.config.dispatch.wave_minutes,
             "waves": [clock(m) for m in tw.config.outbound.wave_stage_by_minutes],
             "dock_opens": clock(tw.config.induct.start_minute - tw.config.unload_lead_minutes),
             "scale": tw.config.scale,

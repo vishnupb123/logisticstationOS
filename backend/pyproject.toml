@@ -30,6 +30,9 @@ dependencies = [
     # rather than an extra.
     "opentelemetry-api>=1.27,<2.0",
     "opentelemetry-sdk>=1.27,<2.0",
+    # v2.3: the downloadable shift-plan PDF (app/simulation/station_ops/plan_pdf.py)
+    # — pure Python, generated on the local server, no external service.
+    "reportlab>=4.2,<5.0",
 ]
 
 [project.optional-dependencies]

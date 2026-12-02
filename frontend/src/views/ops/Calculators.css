@@ -1,0 +1,130 @@
+.calc-note {
+  font-size: 12px;
+  margin: 0;
+}
+
+.calc-edited {
+  font-size: 12px;
+}
+
+.calc-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px 14px;
+  margin-bottom: 12px;
+}
+
+.calc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.calc-field__hint {
+  font-size: 11px;
+}
+
+.calc-num {
+  width: 100%;
+  max-width: 140px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.calc-table td .calc-num {
+  max-width: 100px;
+  text-align: right;
+}
+
+.calc-table select {
+  font: inherit;
+  font-size: 12px;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 4px;
+}
+
+.calc-table td {
+  padding: 5px 8px;
+}
+
+.calc-table .num {
+  text-align: right;
+}
+
+.calc-error {
+  color: var(--status-critical);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.calc-formulas {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-top: 12px;
+}
+
+.calc-formulas__head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.calc-formulas__head .page-section-title {
+  margin: 0;
+}
+
+.calc-prov {
+  text-transform: none;
+  white-space: normal;
+}
+
+.calc-formulas dl {
+  margin: 8px 0 0;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.calc-formulas dl > div {
+  display: grid;
+  grid-template-columns: minmax(110px, 160px) 1fr;
+  gap: 10px;
+}
+
+.calc-formulas dt {
+  color: var(--text-muted);
+  text-transform: capitalize;
+}
+
+.calc-formulas dd {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.calc-met {
+  text-transform: none;
+}
+
+.calc-advice {
+  display: inline-block;
+  font-size: 13px;
+  padding: 4px 12px;
+  text-transform: none;
+  margin: 0;
+  align-self: flex-start;
+}

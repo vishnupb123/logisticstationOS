@@ -13,3 +13,17 @@ data/processed/*
 data/synthetic/*
 data/analytics/*
 !data/*/.gitkeep
+# Real reference material — never in an image (CLAUDE.md hard rule 1)
+images
+images_new
+V2
+linehaul_details_view
+Calculator
+frontend/dist
+frontend/test-results
+frontend/e2e
+ml
+backend/.venv
+backend/tests
+.env
+**/.env

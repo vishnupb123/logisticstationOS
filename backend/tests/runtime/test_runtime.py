@@ -66,8 +66,10 @@ def test_chat_answers_and_acts_on_the_live_station(session):
     _wait_minute(session, 200)
     bot = StationAssistant(session)
     assert "DEA" in bot.handle("status").reply
+    # v2.3: moving people is physical — chat issues a floor instruction
     r = bot.handle("move 1 problem solve to stow")
-    assert r.intent == "action" and "problem_solve → stow" in r.actions[0]["effect"]
+    assert r.intent == "action" and r.actions[0]["floor"] and "FL-" in r.actions[0]["effect"]
+    assert "floor instruction" in r.reply
     r = bot.handle("simulate a jam on line 2 for 20 min")
     assert "L2 jammed" in r.reply
     r = bot.handle("what if we vet 2 stowers")
@@ -86,6 +88,11 @@ def test_advise_mode_recommendations_can_be_approved(session):
     pending = [a for a in session.loop.actions if a.status == "pending"]
     assert pending
     a = session.approve(pending[0].id)
+    # v2.3: the physical part of an approved recommendation waits for the floor
+    assert a.status == ("on_floor" if a.floor_tasks else "applied")
+    for t in a.floor_tasks:
+        session.floor_done(t)
+    session.state()
     assert a.status == "applied"
     with pytest.raises(ValueError):
         session.approve(pending[0].id)

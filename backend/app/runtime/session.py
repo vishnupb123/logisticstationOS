@@ -15,7 +15,8 @@ import time
 import uuid
 from datetime import UTC, date, datetime
 
-from app.agents.station_ops.loop import AgentAction, Mode, StationOpsAgentLoop
+from app.agents.station_ops.loop import AgentAction, Mode, StationOpsAgentLoop, execute
+from app.simulation.station_ops.action_policy import is_floor
 from app.simulation.station_ops.config import StationOpsConfig
 from app.simulation.station_ops.model import (
     DAY_END_MINUTE,
@@ -134,12 +135,14 @@ class StationSession:
             risks = [r.model_dump(mode="json") for r in self.loop.current_risks]
             # agent recommendations waiting for a person are work items too (E10)
             # pending ones, plus ones a person already decided (kept visible as done/dismissed)
+            self._sync_floor()
             pending = [
                 a
                 for a in self.loop.actions
                 if a.status == "pending"
-                or (a.status in ("dismissed", "applied") and a.decided_by_person)
+                or (a.status in ("dismissed", "applied", "on_floor") and a.decided_by_person)
             ][-30:]
+            floor = self.twin.floor_tasks.view()
             recs = [
                 {
                     "id": f"REC-{a.id}",
@@ -160,7 +163,7 @@ class StationSession:
                         "dismissed"
                         if a.status == "dismissed"
                         else "done"
-                        if a.status == "applied"
+                        if a.status in ("applied", "on_floor")
                         else "pending"
                         if self.twin.now_minute < a.minute + 30
                         else "expired"
@@ -186,6 +189,7 @@ class StationSession:
             )
             wi["summary"] = summ
             views["work_items_v2"] = wi
+        views["floor_tasks"] = floor
         return {
             **cached,
             "views": views,
@@ -273,6 +277,19 @@ class StationSession:
     def work_item(self, item_id: str, verb: str) -> dict:
         with self.lock:
             wi = self.twin.work_items
+            item = wi.by_id(item_id)
+            if item and item["kind"] == "floor_action" and verb == "complete":
+                # done on the floor: the record now reflects the physical change
+                self.floor_done(item["ref"])
+                return wi.by_id(item_id)
+            if item and item["kind"] == "plan_approval" and verb == "complete":
+                self.twin.apply(
+                    Intervention(
+                        kind="approve_plan", at_minute=self.twin.now_minute, source="manager"
+                    )
+                )
+                self._cache = None
+                return wi.by_id(item_id)
             it = wi.complete(item_id) if verb == "complete" else wi.dismiss(item_id)
             if it is None:
                 raise ValueError(f"no work item {item_id}")
@@ -290,6 +307,131 @@ class StationSession:
         with self.lock:
             rows = package_list(self.twin, group, sub, column, by, limit=50000)
         return {"count": len(rows), "items": rows}
+
+    def trip(self, trip_id: str) -> dict | None:
+        """One linehaul's tracking view (status, stops, timeline, synthetic map)."""
+        from app.simulation.station_ops.tracking import trip_tracking
+
+        with self.lock:
+            return trip_tracking(self.twin, trip_id)
+
+    def trips(self, day: str = "today") -> dict:
+        from app.simulation.station_ops.tracking import map_places, trips_overview
+
+        with self.lock:
+            return {"day": day, "trips": trips_overview(self.twin, day), "map": map_places()}
+
+    def weather(self, hours: int = 12) -> dict:
+        """Synthetic weather updates & forecast for the linehaul network."""
+        from app.simulation.station_ops.weather import weather_view
+
+        with self.lock:
+            return weather_view(self.twin, hours)
+
+    # --- v2.3: action policy, floor, people, calculators, the shift plan ------------------
+
+    def associates(self) -> dict:
+        from app.simulation.station_ops import associates
+
+        with self.lock:
+            return associates.view(self.twin)
+
+    def associate(self, login: str) -> dict | None:
+        from app.simulation.station_ops import associates
+
+        with self.lock:
+            return associates.detail(self.twin, login)
+
+    def calculator_defaults(self) -> dict:
+        from app.simulation.station_ops import calculators
+
+        with self.lock:
+            return calculators.defaults(self.twin)
+
+    def shift_plan(self) -> dict:
+        with self.lock:
+            co = self.twin.closeout
+            plan = co.plan
+            return {
+                "tomorrow": co.tomorrow.isoformat(),
+                "truckfile_version": co.truckfile_version,
+                "truckfile_refreshes": co.truckfile_refreshes[-24:],
+                "plan": plan,
+                "history": co.plan_history,
+                "pdf_ready": plan is not None,
+            }
+
+    def shift_plan_pdf(self) -> bytes:
+        from app.simulation.station_ops.plan_pdf import shift_plan_pdf
+
+        with self.lock:
+            return shift_plan_pdf(self.twin)
+
+    def approve_plan(self, who: str = "manager") -> dict:
+        with self.lock:
+            rec = self.twin.apply(
+                Intervention(kind="approve_plan", at_minute=self.twin.now_minute, source=who)
+            )
+            self._cache = None
+        return rec
+
+    # --- v2.4: PM shift, missing parcels, next-shift pack, report PDF -------------------
+
+    def pm_shift(self) -> dict:
+        with self.lock:
+            return self.twin.pm.view()
+
+    def missing_parcels(self) -> dict:
+        with self.lock:
+            return self.twin.dwell.view()
+
+    def search_missing(self, missing_id: str, bags: list[str], who: str = "supervisor") -> dict:
+        """Issue a floor instruction to search bags for a missing parcel."""
+        with self.lock:
+            rec = self.twin.dwell.by_id(missing_id)
+            if rec is None:
+                raise KeyError(missing_id)
+            if rec["status"] not in ("missing", "searching", "not_found"):
+                raise ValueError(f"{missing_id} is already {rec['status'].replace('_', ' ')}")
+            if self.twin.dwell.open_search(rec):
+                raise ValueError(
+                    f"a search for {missing_id} is already waiting on the floor "
+                    f"({self.twin.dwell.open_search(rec)['id']})"
+                )
+            bad = self.twin.dwell.valid_bags(rec, bags)
+            if bad:
+                raise LookupError(f"not in aisle {rec['aisle']}: {', '.join(bad)}")
+            bags = [b for b in bags if b][:12] or self.twin.dwell.recommended_bags(rec)
+        return self.act(
+            Intervention(
+                kind="search_bags",
+                amount=1,
+                target=missing_id,
+                params={"bags": bags, "target": ", ".join(bags)},
+                at_minute=self.twin.now_minute,
+                source=who,
+            )
+        )
+
+    def next_shift(self) -> dict:
+        from app.simulation.station_ops.next_shift import pack
+
+        with self.lock:
+            return pack(self.twin)
+
+    def next_shift_pdf(self) -> bytes:
+        from app.simulation.station_ops.next_shift import next_shift_pdf
+
+        with self.lock:
+            return next_shift_pdf(self.twin)
+
+    def report_pdf(self) -> bytes:
+        from app.simulation.station_ops.report_pdf import shift_report_pdf
+
+        rep = self.report()
+        with self.lock:
+            snap = build_snapshot(self.twin, 0).model_dump(mode="json")
+            return shift_report_pdf(self.twin, rep, snap)
 
     def report(self) -> dict:
         """The one-page shift report: outcomes, causes, decisions, tomorrow."""
@@ -338,6 +480,14 @@ class StationSession:
                 "opportunities": views["shift_plan_v2"]["opportunities"],
                 "rotation": co.rotation_stats,
             },
+            "missing_parcels": {
+                **self.twin.dwell.view()["summary"],
+                "over_threshold_backlog": self.twin.dwell.backlog_over,
+            },
+            "pm_shift": {
+                "trucks": len(self.twin.pm.trucks),
+                "handover": self.twin.pm.handover if self.twin.pm.ended else [],
+            },
             "simulated": True,
         }
 
@@ -376,10 +526,48 @@ class StationSession:
         return self.info()
 
     def act(self, iv: Intervention) -> dict:
+        """A person pressed an action button. A system change or a message is
+        that person's decision and applies now; a physical action only issues
+        a floor instruction (v2.3) — the record changes once it is done on the
+        floor."""
         with self.lock:
-            rec = self.twin.apply(iv.model_copy(update={"at_minute": self.twin.now_minute}))
+            now = self.twin.now_minute
+            if is_floor(iv.kind):
+                effect = execute(
+                    self.twin, iv, source=iv.source or "ui", requested_by="supervisor (button)"
+                )
+                rec = {
+                    "kind": iv.kind,
+                    "minute": now,
+                    "clock": clock(now),
+                    "source": iv.source,
+                    "effect": effect,
+                    "floor": True,
+                }
+            else:
+                rec = self.twin.apply(iv.model_copy(update={"at_minute": now}))
             self._cache = None
         return rec
+
+    def floor_done(self, task_id: str, who: str = "supervisor") -> dict:
+        """A floor instruction was carried out: apply it to the record."""
+        with self.lock:
+            t = self.twin.floor_tasks.complete(task_id, who)
+            self._sync_floor()
+            self._cache = None
+        return t
+
+    def _sync_floor(self) -> None:
+        """An approved action whose floor instructions are all done is applied."""
+        for a in self.loop.actions:
+            if a.status != "on_floor":
+                continue
+            tasks = [self.twin.floor_tasks.by_id(t) for t in a.floor_tasks]
+            if all(t and t["status"] == "done" for t in tasks):
+                a.status = "applied"
+                for t in tasks:
+                    if t["effect"] and t["effect"] not in a.applied_effects:
+                        a.applied_effects.append(t["effect"])
 
     def ack(self, notification_id: int) -> dict | None:
         with self.lock:
@@ -408,14 +596,19 @@ class StationSession:
             raise ValueError(f"no pending recommendation #{action_id}")
         with self.lock:
             for iv in a.chosen_interventions:
-                rec = self.twin.apply(
-                    iv.model_copy(
-                        update={"at_minute": self.twin.now_minute, "source": "human_approved"}
+                a.applied_effects.append(
+                    execute(
+                        self.twin,
+                        iv,
+                        source="human_approved",
+                        requested_by=f"approved: {a.agent_label} recommendation #{a.id}",
+                        action=a,
                     )
                 )
-                a.applied_effects.append(rec["effect"])
             self._cache = None
-        a.applied, a.status = True, "applied"
+        # physical parts wait for the floor; the rest is done now
+        a.applied = not a.floor_tasks
+        a.status = "on_floor" if a.floor_tasks else "applied"
         a.decided_by_person = True
         return a
 

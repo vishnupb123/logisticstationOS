@@ -76,6 +76,13 @@ export interface RouteRow {
   staged_at: string | null;
   departed_at: string | null;
   depart_late_minutes: number | null;
+  /** Sort zone slot, e.g. "B19-3C". */
+  zone?: string | null;
+  wave_window?: string;
+  left_yard_at?: string | null;
+  carts_scanned?: number;
+  /** Van left the yard but the driver has not swiped to finish — still "staged". */
+  swipe_pending?: boolean;
   projected_stage_at: string | null;
   at_risk: boolean;
   not_attempted: number;
@@ -187,11 +194,25 @@ export interface AssociateRow {
   rotation: { clock: string; role: string }[];
 }
 
+/** Driver states from the dispatch view. A route counts as departed only on
+ * swipe to finish (STF); "left_no_swipe" = van gone, route still staged. */
+export type DriverState =
+  | "off_duty"
+  | "en_route"
+  | "checked_in"
+  | "vsa"
+  | "vsa_fix"
+  | "grounded"
+  | "loading"
+  | "on_road"
+  | "left_no_swipe"
+  | "returned";
+
 export interface DriverRow {
   driver_id: string;
   dsp: string;
   route_id: string;
-  state: string;
+  state: DriverState | (string & {});
   standby: boolean;
   notified: boolean;
   check_in_due: string;
@@ -200,6 +221,17 @@ export interface DriverRow {
   late_by: number | null;
   no_show_suspected: boolean;
   departed_at: string | null;
+  wave: number;
+  /** The route's 20-min wave window, e.g. "10:50–11:10". */
+  wave_window: string;
+  carts_scanned: number;
+  carts: number;
+  left_yard_at: string | null;
+  swipe_to_finish_at: string | null;
+  swipe_pending: boolean;
+  swipe_reminded: boolean;
+  /** Swiped after the end of the wave window — a late departure (OTD). */
+  stf_late: boolean;
   stops_done: number;
   stops_total: number;
   failed: number;
@@ -442,6 +474,7 @@ export interface DspRow {
   en_route: number;
   late: number;
   no_show_suspected: number;
+  /** Routes whose van left without a swipe to finish. */
   pending_swipe: number;
   standby_remaining: number;
   late_rate_plan: number;
@@ -678,7 +711,7 @@ export const runtimeApi = {
   control: (body: { paused?: boolean; speed?: number; mode?: Mode }) =>
     api.post<SessionInfo>(`/runtime/sessions/${SID}/control`, body),
   act: (action: StationAction) =>
-    api.post<{ effect: string; clock: string }>(`/runtime/sessions/${SID}/actions`, {
+    api.post<{ effect: string; clock: string; kind?: string; floor?: boolean }>(`/runtime/sessions/${SID}/actions`, {
       amount: 1,
       ...action,
       source: action.source ?? "ui",

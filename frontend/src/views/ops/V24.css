@@ -1,0 +1,367 @@
+/* v2.4 pages: PM shift & yard, missing parcels, next shift. Existing tokens only. */
+
+.v24-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: v24step;
+}
+
+.v24-steps li {
+  counter-increment: v24step;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface-1);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.v24-steps li::before {
+  content: counter(v24step);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--series-1);
+  color: var(--on-fill);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.v24-note {
+  font-size: 13px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--status-warning) 55%, transparent);
+  background: color-mix(in srgb, var(--status-warning) 8%, var(--surface-1));
+  margin: 0;
+}
+
+.v24-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.v24-list li + li {
+  margin-top: 4px;
+}
+
+.v24-small {
+  font-size: 12px;
+}
+
+/* a single-hue horizontal bar with its number in text beside it */
+.v24-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 140px;
+}
+
+.v24-bar__track {
+  flex: 1;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--page-plane);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  min-width: 60px;
+}
+
+.v24-bar__fill {
+  height: 100%;
+  background: var(--series-1);
+  border-radius: 0 4px 4px 0;
+}
+
+.v24-bar__text {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  min-width: 38px;
+  text-align: right;
+}
+
+/* PM shift */
+.pm-assoc {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+  gap: 16px;
+}
+
+@media (max-width: 760px) {
+  .pm-assoc {
+    grid-template-columns: 1fr;
+  }
+}
+
+.pm-assoc__now {
+  font-size: 15px;
+  margin: 4px 0 2px;
+}
+
+.pm-duties {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.pm-duties th,
+.pm-duties td {
+  padding: 4px 6px;
+  text-align: left;
+  border-bottom: 1px solid var(--gridline);
+}
+
+.pm-duties th {
+  font-weight: 500;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.pm-gauges {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px 20px;
+}
+
+.dt tr.pm-detail-row > td {
+  white-space: normal;
+  background: var(--page-plane);
+  padding: 10px 12px;
+}
+
+.pm-expand {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 7px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.pm-expand:focus-visible {
+  outline: 2px solid var(--series-1);
+  outline-offset: 1px;
+}
+
+.pm-gtdr {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.pm-gtdr__rec {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface-1);
+  font-size: 12px;
+}
+
+.pm-gtdr__head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.pm-phase {
+  margin-top: 8px;
+}
+
+.pm-phase__head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-weight: 600;
+}
+
+.pm-phase ul {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+}
+
+.pm-phase li {
+  display: flex;
+  gap: 6px;
+  padding: 1px 0;
+  color: var(--text-secondary);
+}
+
+.pm-check {
+  width: 14px;
+  flex: none;
+  text-align: center;
+}
+
+.pm-check--done {
+  color: var(--status-good);
+}
+
+/* missing parcels */
+.mp-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface-1);
+}
+
+.mp-item + .mp-item {
+  margin-top: 12px;
+}
+
+.mp-item__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  margin-bottom: 6px;
+}
+
+.mp-item__head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.mp-cover {
+  font-size: 13px;
+  margin: 4px 0 8px;
+}
+
+.mp-method {
+  font-size: 12px;
+  margin: 8px 0 0;
+}
+
+.mp-search {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.mp-pending {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px dashed color-mix(in srgb, var(--status-warning) 60%, transparent);
+  background: color-mix(in srgb, var(--status-warning) 8%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.mp-result {
+  font-size: 12px;
+}
+
+/* next shift */
+.ns-sev {
+  min-width: 64px;
+  text-align: center;
+}
+
+.v24-wrap {
+  display: block;
+  white-space: normal;
+  min-width: 220px;
+  max-width: 420px;
+}
+
+.v24-wrap--narrow {
+  min-width: 120px;
+  max-width: 200px;
+}
+
+.ns-kv {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.ns-kv th,
+.ns-kv td {
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--gridline);
+  text-align: left;
+  font-weight: 400;
+}
+
+.ns-kv td {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ns-kv tr.ns-total th,
+.ns-kv tr.ns-total td {
+  font-weight: 700;
+}
+
+.ns-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.button[aria-disabled="true"] {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+/* same as TripBits.css — repeated so these pages don't depend on that import */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.v24-pill-plain {
+  text-transform: none;
+}
+
+.dt tbody th.pm-rowhead {
+  text-align: left;
+  font-weight: 500;
+  font-size: 13px;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--text-primary);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--gridline);
+  white-space: nowrap;
+}
+
+/* these pages put sentences in pills — keep their own casing */
+.v24-page .pill {
+  text-transform: none;
+}
+
+.ns-kv th {
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.v24-date {
+  font-size: 18px;
+}

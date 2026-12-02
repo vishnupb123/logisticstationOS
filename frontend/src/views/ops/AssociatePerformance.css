@@ -1,0 +1,83 @@
+.ap-governance {
+  border: 1px solid color-mix(in srgb, var(--series-1) 40%, transparent);
+  background: color-mix(in srgb, var(--series-1) 7%, transparent);
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+.ap-count {
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ap-count--on {
+  border-color: var(--series-1);
+  box-shadow: inset 0 0 0 1px var(--series-1);
+}
+
+.ap-avg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  font-size: 13px;
+}
+
+.ap-filter {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ap-legend {
+  font-size: 12px;
+}
+
+.ap-ratio {
+  text-transform: none;
+}
+
+.ap-loc {
+  font-size: 11px;
+}
+
+.ap-split {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1700px) {
+  .ap-split {
+    grid-template-columns: 1fr;
+  }
+
+  .ap-split > :last-child {
+    order: -1;
+  }
+}
+
+.ap-bytask {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+}
+
+.ap-bytask li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--gridline);
+  padding: 4px 0;
+}
+
+.ap-note {
+  font-size: 12px;
+  margin: 0;
+}

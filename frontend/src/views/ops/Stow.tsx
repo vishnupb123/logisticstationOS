@@ -3,7 +3,9 @@
 // fill grid, and the problem-solve queue with rebalancing levers.
 import type { LiveState } from "../../api/runtime";
 import { pctv } from "../../api/runtime";
-import type { Finger, StowCluster } from "../../api/runtimeV2";
+import { Link } from "react-router-dom";
+import { useMissingParcels } from "../../api/v24";
+import type { Finger, StowAisle, StowCluster } from "../../api/runtimeV2";
 import { DataUpdated } from "../../components/DataUpdated";
 import { Card } from "../../components/Card";
 import { type Column, DataTable } from "../../components/DataTable";
@@ -21,6 +23,23 @@ export function StowBuffers() {
       </PageHeader>
       <LiveGate>{(s) => <StowBody s={s} />}</LiveGate>
     </div>
+  );
+}
+
+/** v2.4: missing parcels (stow buffered 60+ min) — count plus a link to the locator page. */
+function MissingStat() {
+  const q = useMissingParcels();
+  const m = q.data;
+  return (
+    <Stat
+      label="Missing parcels"
+      value={<span data-testid="stow-missing-count">{m ? m.summary.missing_open : "—"}</span>}
+      sub={
+        <Link to="/missing-parcels" data-testid="stow-missing-link">
+          {m ? `${m.stow_buffered_now} stow buffered · find them →` : "find them →"}
+        </Link>
+      }
+    />
   );
 }
 
@@ -45,6 +64,7 @@ function StowBody({ s }: { s: LiveState }) {
         <Stat label="Jackpot" value={snap.sort.jackpot} />
         <Stat label="Problem solve" value={snap.induct.problem_queue} sub="queued" />
         <Stat label="Flex (VET) left" value={snap.labor.flex_remaining} />
+        <MissingStat />
       </StatRow>
       <div className="toolbar-inline">
         <ActButton action={{ kind: "add_stowers", amount: 2 }} label="VET 2 stowers" testId="vet-stowers" />
@@ -52,6 +72,7 @@ function StowBody({ s }: { s: LiveState }) {
         <ActButton action={{ kind: "move_associates", target: "problem_solve", amount: 1, params: { from_role: "stow", to_role: "problem_solve" } }} label="Move 1 stow → problem solve" />
         <ActButton action={{ kind: "open_induct_line" }} label="Open spare induct line" />
       </div>
+      <FloorLayout s={s} />
       <StowBreakdown s={s} />
       <Fingers s={s} />
       <Card title="Stow buffers (aisle groups)">
@@ -82,6 +103,140 @@ function StowBody({ s }: { s: LiveState }) {
 }
 
 const pct = (v: number | null | undefined, d = 1) => pctv(v, d);
+
+// Floor layout (v2.1): sort zones A1–A26 and B1–B68 (B has two parallel sides,
+// B1–B34 and B35–B68). Two facing zones share an aisle and one hamper; each
+// stower is assigned 2–3 aisles. Non-conveyables go to the NC cage, sorted by
+// zone range, then stowed by hand.
+function FloorLayout({ s }: { s: LiveState }) {
+  const st = s.views.stow_v2;
+  const rule = st.aisle_rule;
+  const aps = st.aisles_per_stower;
+  const inRule = aps !== null && aps >= rule.min && aps <= rule.max;
+  const sides = [...new Set(st.aisles.map((a) => a.side))];
+  const stowerCount = st.stow_assignment.length;
+  const outside = st.stow_assignment.filter((x) => x.aisles.length < rule.min || x.aisles.length > rule.max);
+  const aisleCols: Column<StowAisle>[] = [
+    { key: "aisle", label: "Aisle", filter: true },
+    { key: "zones", label: "Facing zones", value: (a) => a.zones.join(" + ") },
+    { key: "hamper", label: "Hamper (pkgs)", num: true },
+    { key: "routes", label: "Routes", num: true },
+    {
+      key: "stowers",
+      label: "Stowers",
+      value: (a) => a.stowers.join(", "),
+      render: (a) => (a.stowers.length ? a.stowers.join(", ") : <span className="late">unassigned</span>),
+    },
+  ];
+  const nc = st.nc;
+  const ncZones = Object.entries(nc.by_zone_range).sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
+  return (
+    <>
+      <Card title="Floor layout — aisles, hampers and stower assignment">
+        <StatRow>
+          <Stat
+            label="Aisles per stower"
+            value={<span data-testid="aisles-per-stower">{aps === null ? "—" : aps.toFixed(1)}</span>}
+            sub={
+              <>
+                rule {rule.min}–{rule.max} ·{" "}
+                {aps === null ? "no stowers" : inRule ? "within rule" : <span className="late">{aps < rule.min ? "below rule" : "above rule"}</span>}
+              </>
+            }
+          />
+          <Stat label="Active aisles" value={st.aisles.length} sub="2 facing zones · 1 hamper each" />
+          <Stat label="Assigned stowers" value={stowerCount} sub={outside.length ? <span className="late">{outside.length} outside rule</span> : "all within rule"} />
+          <Stat label="Help stows" value={st.help_stows.toLocaleString()} sub="stowed outside own aisles" />
+          <Stat label="NC cage" value={nc.cage} sub={`${nc.inducted.toLocaleString()} NC inducted`} />
+        </StatRow>
+        <div className="grid-2">
+          <div data-testid="aisle-table">
+            {sides.map((side) => {
+              const rows = st.aisles.filter((a) => a.side === side);
+              return (
+                <div key={side}>
+                  <h3 className="page-section-title">
+                    Side {side} · {rows.length} aisles · {rows.reduce((x, a) => x + a.hamper, 0).toLocaleString()} in hampers
+                  </h3>
+                  <DataTable testId={`aisles-${side}`} columns={aisleCols} rows={rows} rowKey={(a) => a.aisle} maxHeight={260} empty="No active aisles." />
+                </div>
+              );
+            })}
+            {sides.length === 0 && <p className="muted">No active aisles yet.</p>}
+          </div>
+          <div>
+            <h3 className="page-section-title">Stower assignment ({stowerCount})</h3>
+            <DataTable
+              testId="stow-assignment"
+              columns={[
+                { key: "login", label: "Stower", filter: true },
+                { key: "aisles", label: "Aisles", value: (x) => x.aisles.join(", ") },
+                {
+                  key: "n",
+                  label: "Count",
+                  num: true,
+                  value: (x) => x.aisles.length,
+                  render: (x) =>
+                    x.aisles.length < rule.min || x.aisles.length > rule.max ? (
+                      <span>
+                        {x.aisles.length} <span className="cell-tag cell-tag--behind">outside {rule.min}–{rule.max}</span>
+                      </span>
+                    ) : (
+                      x.aisles.length
+                    ),
+                },
+              ]}
+              rows={st.stow_assignment}
+              rowKey={(x) => x.login}
+              maxHeight={560}
+              empty="No stowers assigned yet."
+            />
+          </div>
+        </div>
+        <p className="muted" style={{ fontSize: 12 }}>
+          Sort zones A1–A26 and B1–B68; B runs as two parallel sides (B1–B34, B35–B68). Two facing zones share one aisle and
+          one hamper (e.g. B19-B20); a package's slot reads zone-level-position, e.g. B19-3C. Each stower covers 2–3 aisles.
+        </p>
+        <DataUpdated clock={s.snapshot.clock} />
+      </Card>
+      <Card title="NC cage — non-conveyables">
+        <div data-testid="nc-cage">
+          <StatRow>
+            <Stat label="In NC cage" value={nc.cage} />
+            <Stat label="NC inducted today" value={nc.inducted.toLocaleString()} />
+            <Stat label="NC stowers" value={nc.stowers.length} sub={nc.stowers.join(", ") || "none"} />
+          </StatRow>
+          {ncZones.length === 0 ? (
+            <p className="muted" style={{ fontSize: 13 }}>
+              The cage is empty — every non-conveyable has been stowed.
+            </p>
+          ) : (
+            <table className="ladder">
+              <thead>
+                <tr>
+                  <th>Zone range</th>
+                  <th className="num">Packages in cage</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ncZones.map(([z, n]) => (
+                  <tr key={z}>
+                    <td>{z}</td>
+                    <td className="num tabular">{n.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <p className="muted" style={{ fontSize: 12 }}>
+            Non-conveyables come off the NC flexi belt into the cage, sorted by zone range, then a stower takes them to their
+            zones by hand.
+          </p>
+        </div>
+      </Card>
+    </>
+  );
+}
 
 function StowBreakdown({ s }: { s: LiveState }) {
   const rows = s.views.stow_v2.clusters;

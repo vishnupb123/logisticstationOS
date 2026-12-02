@@ -189,6 +189,12 @@ export interface AgentAction {
   applied_effects: string[];
   advisory: string | null;
   rationale: string;
+  /** v2.3: the concrete interventions behind `chosen` (each has a kind → action class). */
+  chosen_interventions?: { kind: string; amount?: number; target?: string | null; params?: Record<string, unknown>; source?: string }[];
+  /** v2.3: floor instructions issued when a floor-class recommendation was approved. */
+  floor_tasks?: string[];
+  /** v2.3: the recommendation came from a chat goal ("fix stow WIP") — recommend only. */
+  from_chat?: boolean;
 }
 
 export interface Frame {
@@ -367,7 +373,7 @@ export const RISK_LABEL: Record<string, string> = {
   problem_solve_backlog: "Problem-solve backlog",
   driver_late: "Drivers projected late",
   driver_no_show: "Driver no-show",
-  pending_swipe: "Drivers pending swipe",
+  pending_swipe: "Vans left without swipe to finish",
   wave_checkin_upcoming: "Wave check-in reminders",
   traffic_incident: "Traffic incident",
   hv_backlog: "High-value cage backlog",

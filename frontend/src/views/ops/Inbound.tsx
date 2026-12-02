@@ -4,9 +4,13 @@
 // control that splits volume per group value, unload sequence, and a trip
 // drawer (legs timeline, assets, issues, watch toggle, containers).
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import type { LiveState } from "../../api/runtime";
-import type { GroupByKey, LinehaulV2, StatusLadder } from "../../api/runtimeV2";
+import { type GroupByKey, type LinehaulV2, type StatusLadder, type TripDay, useTrips, useWeather } from "../../api/runtimeV2";
+import { TripCard } from "../../components/TripCard";
+import { TripMap } from "../../components/TripMap";
+import { WeatherPanel } from "../../components/WeatherPanel";
+import { ErrorState, LoadingState } from "../../components/QueryStates";
 import { Card } from "../../components/Card";
 import { type Column, DataTable } from "../../components/DataTable";
 import { DataSourceBadge } from "../../components/DataSourceBadge";
@@ -52,7 +56,9 @@ export function TripStatus({ status }: { status: LinehaulV2["status"] }) {
 }
 
 export function Inbound() {
-  const [tab, setTab] = useState<"Overall status" | "Linehauls">("Overall status");
+  const [params, setParams] = useSearchParams();
+  const tab: "Overall status" | "Linehauls" = params.get("tab") === "linehauls" ? "Linehauls" : "Overall status";
+  const setTab = (t: "Overall status" | "Linehauls") => setParams(t === "Linehauls" ? { tab: "linehauls" } : {}, { replace: true });
   return (
     <div>
       <PageHeader eyebrow="Inbound" title="Receive" badges={<DataSourceBadge kind="simulated" />}>
@@ -221,10 +227,16 @@ function Linehauls({ s }: { s: LiveState }) {
     {
       key: "act",
       label: "",
-      render: (t) =>
-        t.status === "In-Transit" || t.status === "In Yard" ? (
-          <ActButton action={{ kind: "resequence_unload", target: t.trip_id }} label="Unload first" />
-        ) : null,
+      render: (t) => (
+        <span className="act">
+          <Link className="button button--sm" style={{ textDecoration: "none" }} to={`/inbound/trips/${encodeURIComponent(t.trip_id)}`} data-testid={`view-trip-${t.trip_id}`}>
+            View
+          </Link>
+          {(t.status === "In-Transit" || t.status === "In Yard") && (
+            <ActButton action={{ kind: "resequence_unload", target: t.trip_id }} label="Unload first" />
+          )}
+        </span>
+      ),
     },
   ];
   const arrived = trips.filter((t) => t.status === "Arrived" || t.status === "In Yard");
@@ -266,8 +278,72 @@ function Linehauls({ s }: { s: LiveState }) {
         </p>
         <DataUpdated clock={s.snapshot.clock} />
       </Card>
+      <AllTripsMap />
       {trip && <TripDrawer trip={trip} onClose={() => setTripId(null)} />}
     </div>
+  );
+}
+
+/** Every truckfile trip — today's or tomorrow's — on the real basemap, with
+ * the trip cards beside it and the synthetic weather overlay underneath. */
+function AllTripsMap() {
+  const navigate = useNavigate();
+  const [day, setDay] = useState<TripDay>("today");
+  const q = useTrips(day);
+  const wx = useWeather(12);
+  const trips = q.data?.trips ?? [];
+  const done = (t: { status: string }) => ["Arrived", "In Yard", "Unloading", "Cancelled"].includes(t.status);
+  const onWay = trips.filter((t) => !done(t));
+  // trips still on the way first; n keeps the map marker number
+  const numbered = trips.map((t, i) => ({ t, n: i + 1 }));
+  const ordered = [...numbered.filter((x) => !done(x.t)), ...numbered.filter((x) => done(x.t))];
+  return (
+    <>
+      <Card title={`Linehaul map — ${day === "today" ? "today's" : "tomorrow's"} truckfile (${onWay.length} on the way)`}>
+        <div className="toolbar-inline" role="group" aria-label="Truckfile day">
+          {(["today", "tomorrow"] as TripDay[]).map((d) => (
+            <button
+              key={d}
+              className={`button button--sm${d === day ? " button--primary" : ""}`}
+              aria-pressed={d === day}
+              onClick={() => setDay(d)}
+              data-testid={`trips-day-${d}`}
+            >
+              {d === "today" ? "Today" : "Tomorrow"}
+            </button>
+          ))}
+        </div>
+        <div className="trips-split">
+          <div className="trips-split__map">
+            {q.data && (
+              <TripMap
+                key={day}
+                map={q.data.map}
+                trips={trips}
+                weather={wx.data}
+                onSelect={(id) => navigate(`/inbound/trips/${encodeURIComponent(id)}`)}
+                height={560}
+                testId="trips-map"
+              />
+            )}
+          </div>
+          <ol className="trips-cards" data-testid="trips-map-list" aria-label="Trips">
+            {ordered.map(({ t, n }) => (
+              <li key={t.trip_id}>
+                <TripCard t={t} n={n} />
+              </li>
+            ))}
+          </ol>
+        </div>
+        <p className="muted" style={{ fontSize: 12 }}>
+          {q.data?.map.attribution} Positions follow each trip's announced ETA on the truckfile (the latest revision the station
+          knows); tomorrow's ferry delays only appear after a ferry check. Card numbers match the map markers.
+        </p>
+      </Card>
+      <Card title="Weather updates & forecast" actions={<DataSourceBadge kind="simulated" />}>
+        {wx.data ? <WeatherPanel w={wx.data} /> : wx.error ? <ErrorState error={wx.error} /> : <LoadingState />}
+      </Card>
+    </>
   );
 }
 

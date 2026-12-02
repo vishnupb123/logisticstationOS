@@ -1,0 +1,204 @@
+/* Flow balance card + per-belt PPH cards (Sort Overview, v2.1). */
+.flow-hint {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin: 0 0 10px;
+}
+
+.flow-levers {
+  margin-bottom: 12px;
+}
+
+.flow-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.flow-qbar-cell {
+  width: 45%;
+}
+
+.flow-qbar {
+  height: 8px;
+  border-radius: 0 4px 4px 0;
+  background: var(--series-1);
+}
+
+.flow-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+}
+
+.flow-log li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--gridline);
+}
+
+/* confirm dialog (centered) */
+.confirm-scrim {
+  justify-content: center;
+  align-items: center;
+  padding: 16px;
+}
+
+.confirm-dialog {
+  width: min(520px, 100%);
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+  padding: 18px 20px;
+  font-size: 13px;
+  outline: none;
+}
+
+.confirm-dialog h2 {
+  font-size: 16px;
+  margin: 0 0 8px;
+}
+
+.confirm-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.confirm-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.confirm-fields select {
+  font: inherit;
+  font-weight: 400;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-primary);
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* belt cards */
+.belt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.belt-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface-1);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.belt-card__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.belt-card__nums {
+  font-size: 12px;
+}
+
+.belt-card__big {
+  font-size: 22px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.belt-bar {
+  position: relative;
+  height: 10px;
+  margin-top: 4px;
+  background: color-mix(in srgb, var(--gridline) 60%, transparent);
+  border-radius: 0 5px 5px 0;
+}
+
+.belt-bar__fill {
+  height: 100%;
+  background: var(--series-1);
+  border-radius: 0 4px 4px 0;
+}
+
+.belt-bar__marker {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text-primary);
+}
+
+.belt-bar__axis {
+  position: relative;
+  height: 14px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.belt-bar__axis span {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.belt-bar__axis span:first-child {
+  transform: none;
+}
+
+.belt-bar__axis span:last-child {
+  transform: translateX(-100%);
+}
+
+.belt-card__pct {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.belt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chip {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.chip--warn {
+  border-color: color-mix(in srgb, var(--status-warning) 55%, transparent);
+  background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+  color: var(--text-primary);
+}
+
+.belt-card__foot {
+  font-size: 12px;
+}
